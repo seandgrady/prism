@@ -33,6 +33,8 @@ import re
 import subprocess
 from typing import Any, Mapping, Sequence
 
+from ._js_paths import JsPathConfigFinder, alias_candidates
+
 __all__ = [
     "CodeGraph",
     "build_code_graph",
@@ -72,10 +74,13 @@ _SKIP_DIRS: frozenset[str] = frozenset(
 _JS_IMPORT_RX = re.compile(
     r"""(?:(?:import|export)\s+(?:[^'"]+\s+from\s+)?|require\s*\(\s*)['"](\.[^'"]+)['"]"""
 )
-_JS_IMPORT_STMT_RX = re.compile(
+_JS_IMPORT_STMT_HEAD = (
     r"""(?:(?:^|[;\n])[ \t]*(?P<kw>import|export)\s+(?P<clause>[^'";=]+?)\s+from\s+|"""
-    r"""(?:^|[;\n])[ \t]*import\s+|require\s*\(\s*)['"](?P<spec>\.[^'"]+)['"]"""
+    r"""(?:^|[;\n])[ \t]*import\s+|require\s*\(\s*)"""
 )
+_JS_IMPORT_STMT_RX = re.compile(_JS_IMPORT_STMT_HEAD + r"""['"](?P<spec>\.[^'"]+)['"]""")
+# Bare (non-relative, non-absolute) specifiers; only read where a tsconfig/jsconfig gives aliases.
+_JS_BARE_IMPORT_STMT_RX = re.compile(_JS_IMPORT_STMT_HEAD + r"""['"](?P<spec>[^'"./\s][^'"\s]*)['"]""")
 _JS_TYPE_PREFIX_RX = re.compile(r"^type(?:\s|\{|\*)")
 _JS_INLINE_TYPE_SPEC_RX = re.compile(r"^type\s+[A-Za-z_$]")
 _CPP_INCLUDE_RX = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.MULTILINE)
@@ -172,12 +177,14 @@ def _is_type_only_js_clause(clause: str) -> bool:
     return False
 
 
-def _extract_js_imports_split(txt: str) -> tuple[list[str], list[str], set[str]]:
+def _extract_js_imports_split(
+    txt: str, rx: re.Pattern[str] = _JS_IMPORT_STMT_RX
+) -> tuple[list[str], list[str], set[str]]:
     """Split JS/TS relative imports into `(runtime_specs, type_only_specs, type_only_symbols)`."""
     runtime_specs: list[str] = []
     type_only_specs: list[str] = []
     type_only_syms: set[str] = set()
-    for m in _JS_IMPORT_STMT_RX.finditer(txt):
+    for m in rx.finditer(txt):
         clause = m.group("clause")
         spec = m.group("spec")
         if clause is not None and _is_type_only_js_clause(clause):
@@ -339,7 +346,11 @@ def _resolve_py_target(target: str, mod_to_idx: Mapping[str, int]) -> int | None
 
 
 def _resolve_rel_js(src_fp: pathlib.Path, raw_imp: str, by_res: Mapping[pathlib.Path, int]) -> int | None:
-    cand_base = (src_fp.parent / raw_imp).resolve()
+    return _resolve_js_base(src_fp.parent / raw_imp, by_res)
+
+
+def _resolve_js_base(base: pathlib.Path, by_res: Mapping[pathlib.Path, int]) -> int | None:
+    cand_base = base.resolve()
     candidates = [cand_base]
     if not cand_base.suffix:
         for ext in (".mjs", ".js", ".ts", ".tsx", ".jsx", ".cjs"):
@@ -428,6 +439,8 @@ def build_code_graph(
         sym: next(iter(owners)) for sym, owners in swift_sym_owners.items() if len(owners) == 1
     }
 
+    js_cfg_finder = JsPathConfigFinder(root_p)
+
     def _find_targets_for_file(fp: pathlib.Path, rel: str, self_idx: int | None) -> Counter[int]:
         hits: Counter[int] = Counter()
         if self_idx is not None and self_idx in swift_sources_cache:
@@ -457,6 +470,15 @@ def build_code_graph(
                 j = _resolve_rel_js(fp, raw_imp, by_res)
                 if j is not None and j != self_idx:
                     hits[j] += 1
+            js_cfg = js_cfg_finder.for_file(fp)
+            if js_cfg is not None:
+                for raw_imp in _extract_js_imports_split(txt, _JS_BARE_IMPORT_STMT_RX)[0]:
+                    for cand in alias_candidates(raw_imp, js_cfg):
+                        j = _resolve_js_base(cand, by_res)
+                        if j is not None:
+                            if j != self_idx:
+                                hits[j] += 1
+                            break
         elif suf in (".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"):
             for m in _CPP_INCLUDE_RX.finditer(txt):
                 inc = m.group(1)
