@@ -35,6 +35,7 @@ from prism.skeleton_types import (
     SkeletonEvent,
     estimate_tokens,
     get_core_extractor,
+    infer_se_band,
     split_source_lines,
 )
 
@@ -49,6 +50,8 @@ __all__ = [
     "analyze_name_prime_delta",
     "audit_source_phase_delta",
     "format_phase_delta_report",
+    "DATA_HOMONYMS",
+    "PHASE_DELTA_SKIP_BANDS",
 ]
 
 FACET_KEYS: tuple[str, ...] = (
@@ -1072,6 +1075,27 @@ _PRIME_PATTERNS: Mapping[str, tuple[tuple[re.Pattern[str], float], ...]] = {
     ),
 }
 
+# Name tokens that often name plain data, mapped to the facet they would claim. In a PURE body
+# (no auth/net/store/destructive/orchestration sink) such a token claims nothing, unless another
+# token of the same name claims the same facet (`save_store` keeps its claim). Strong security
+# words (`jwt`, `password`, `login`, ...) never belong here. Extend with a case in
+# tests/test_phase_delta_homonyms_and_tests.py.
+DATA_HOMONYMS: Mapping[str, str] = {
+    "signature": "AUTH_CRYPTO",  # a signature line of text, a dedupe key
+    "sign": "AUTH_CRYPTO",       # sign-in sheets, the sign of a number
+    "sql": "DB_STORE",           # builders that return SQL text, never run it
+    "store": "DB_STORE",         # a shop
+    "server": "IO_NET",          # a host:port label, a person who serves
+    "dispatch": "CONTROL_ORCH",  # dispatching work orders, vehicles
+    "schedule": "CONTROL_ORCH",  # a timetable
+}
+
+# Bands `audit_source_phase_delta` skips unless `include_tests=True`: a test's name is a sentence
+# about behaviour, not a claim about what its fixture-heavy body does.
+PHASE_DELTA_SKIP_BANDS: tuple[str, ...] = ("UNIT", "INTEGRATION")
+
+_SINK_FACETS: tuple[str, ...] = ("AUTH_CRYPTO", "IO_NET", "DB_STORE", "DESTRUCTIVE", "CONTROL_ORCH")
+
 _MORPHEME_SPLIT_RX = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\b)|[A-Z]?[a-z]+|\d+")
 
 
@@ -1094,12 +1118,28 @@ def _normalize_vec(scores: Mapping[str, float]) -> dict[str, float]:
     return {k: round(scores.get(k, 0.0) / norm, 4) for k in FACET_KEYS}
 
 
-def _name_prior_vector(symbol_name: str) -> tuple[dict[str, float], float, list[str]]:
-    """Infer operational facet prior strictly from the symbol's English morphemes."""
+def _homonyms_to_drop(morphemes: Sequence[str]) -> frozenset[str]:
+    """`DATA_HOMONYMS` tokens in `morphemes` whose facet no non-homonym token also claims."""
+    other_facets = {
+        _NAME_MORPHEME_FACETS[t][0] for t in morphemes if t in _NAME_MORPHEME_FACETS and t not in DATA_HOMONYMS
+    }
+    return frozenset(t for t in morphemes if t in DATA_HOMONYMS and DATA_HOMONYMS[t] not in other_facets)
+
+
+def _name_prior_vector(
+    symbol_name: str, *, pure_body: bool = False
+) -> tuple[dict[str, float], float, list[str]]:
+    """Infer operational facet prior strictly from the symbol's English morphemes.
+
+    With `pure_body`, data homonyms (`DATA_HOMONYMS`) make no claim (see `_homonyms_to_drop`).
+    """
     morphemes = _split_morphemes(symbol_name)
+    drop = _homonyms_to_drop(morphemes) if pure_body else frozenset()
     raw: dict[str, float] = {k: 0.0 for k in FACET_KEYS}
     matched: list[str] = []
     for tok in morphemes:
+        if tok in drop:
+            continue
         hit = _NAME_MORPHEME_FACETS.get(tok)
         if hit is not None:
             facet, weight = hit
@@ -1170,8 +1210,9 @@ def analyze_name_prime_delta(
     blind_body = norm.blind_source
     fft = analyze_source_fft(blind_body)
 
-    p_name, prior_strength, _matched_m = _name_prior_vector(symbol_name)
     p_prime, raw_prime, loop_count = _blind_prime_vector(blind_body)
+    pure_body = all(raw_prime[k] == 0.0 for k in _SINK_FACETS)
+    p_name, prior_strength, _matched_m = _name_prior_vector(symbol_name, pure_body=pure_body)
 
     name_top = max(FACET_KEYS, key=lambda k: p_name[k]) if prior_strength > 0 else "NONE"
     prime_top = max(FACET_KEYS, key=lambda k: p_prime[k])
@@ -1290,8 +1331,12 @@ def audit_source_phase_delta(
     events: Sequence[SkeletonEvent] | None = None,
     *,
     min_delta: float = 0.0,
+    include_tests: bool = False,
 ) -> list[PhaseDeltaFinding]:
-    """Run Name-vs-Prime Phase Delta across every callable symbol in `source`, sorted by delta desc."""
+    """Run Name-vs-Prime Phase Delta across every callable symbol in `source`, sorted by delta desc.
+
+    Symbols in a `PHASE_DELTA_SKIP_BANDS` band (test files) are skipped unless `include_tests`.
+    """
     if events is None:
         extractor = get_core_extractor("extract")
         if extractor is None:
@@ -1302,6 +1347,8 @@ def audit_source_phase_delta(
     findings: list[PhaseDeltaFinding] = []
     for ev in events:
         if ev.kind not in ("func", "async_func", "method"):
+            continue
+        if not include_tests and (ev.band or infer_se_band(ev.path or path)) in PHASE_DELTA_SKIP_BANDS:
             continue
         leaf = _symbol_leaf_name(ev.event_id)
         if not leaf or (leaf.startswith("__") and leaf.endswith("__")):

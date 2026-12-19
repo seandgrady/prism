@@ -888,6 +888,7 @@ def _phase_delta_main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--top", type=int, default=25, help="Maximum findings to display in text mode (default: 25).")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Emit machine-readable JSON.")
     parser.add_argument("--fail-on-lie", action="store_true", help="Exit 1 if any critical_lie finding is detected.")
+    parser.add_argument("--include-tests", action="store_true", help="Also audit test files (skipped by default).")
     args = parser.parse_args(argv)
 
     all_findings = []
@@ -896,7 +897,7 @@ def _phase_delta_main(argv: Sequence[str] | None = None) -> int:
             parser.error(f"no such file or folder: {root}")
         sources = _collect_xray_sources(root)
         for rel, src in sources.items():
-            all_findings.extend(audit_source_phase_delta(src, rel, min_delta=args.min_delta))
+            all_findings.extend(audit_source_phase_delta(src, rel, min_delta=args.min_delta, include_tests=args.include_tests))
 
     all_findings.sort(key=lambda f: (-f.phase_delta, f.path, f.start_line))
     if args.as_json:
