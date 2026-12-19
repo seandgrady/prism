@@ -1754,6 +1754,8 @@ def audit_triad_repo_spectral(
             "cycle_nodes": cycles.get("cycle_nodes", 0),
             "asymmetry_ratio": cycles.get("asymmetry_ratio", 1.0),
             "top_cycles": cycles.get("cycles", [])[:5],
+            "lazy_cycle_count": cycles.get("lazy_cycle_count", 0),
+            "top_lazy_cycles": cycles.get("lazy_cycles", [])[:5],
         },
         "global_nodal_spine": [
             {**sp, "hub_role": _tag_hub_role(sp["file"])}

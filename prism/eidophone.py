@@ -125,6 +125,8 @@ class CodeGraph:
     components: tuple[tuple[int, ...], ...]  # connected components of `nodes` sorted desc by size
     isolated_indices: tuple[int, ...]  # zero-degree source nodes
     files_dropped: int = 0  # graph-eligible files the `max_files` cap left out (0 = complete)
+    # (src_idx, dep_idx) pairs whose only Python imports are function-local (lazy): they do not run at import time
+    lazy_edges: frozenset[tuple[int, int]] = frozenset()
 
 
 def _is_test_rel(rel: str) -> bool:
@@ -277,9 +279,15 @@ def _py_mod_name(rel_posix: str) -> str:
     return ".".join(parts)
 
 
-def _extract_py_imports(txt: str, rel_posix: str, pkg_prefix: str = "") -> list[tuple[str, tuple[str, ...]]]:
-    """Return `(base_mod, (sub_candidates...))` tuples so `from pkg import submod` links
-    directly to `pkg/submod.py` without creating artificial star edges to `pkg/__init__.py`.
+_PY_FUNC_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef)
+# Import statements only ever sit in these statement lists (match cases and except handlers hold `body`).
+_PY_STMT_FIELDS = ("body", "orelse", "finalbody", "handlers", "cases")
+
+
+def _extract_py_imports_scoped(txt: str, rel_posix: str, pkg_prefix: str = "") -> list[tuple[str, tuple[str, ...], bool]]:
+    """Return `(base_mod, (sub_candidates...), lazy)` tuples so `from pkg import submod` links
+    directly to `pkg/submod.py` without creating artificial star edges to `pkg/__init__.py`;
+    `lazy` is True when the import sits inside a function body (run on call, not at import time).
 
     `pkg_prefix` is the dotted package name of the scan root (see `_py_package_prefix`): relative
     imports are resolved under it, then named root-relative again, so `from . import b` in a
@@ -293,12 +301,14 @@ def _extract_py_imports(txt: str, rel_posix: str, pkg_prefix: str = "") -> list[
 
     def _rootrel(name: str) -> str:
         return name[len(pkg_prefix) + 1 :] if prefix_parts and name.startswith(pkg_prefix + ".") else name
-    out: list[tuple[str, tuple[str, ...]]] = []
-    for node in ast.walk(tree):
+    out: list[tuple[str, tuple[str, ...], bool]] = []
+    stack: list[tuple[ast.AST, bool]] = [(tree, False)]
+    while stack:
+        node, lazy = stack.pop()
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name:
-                    out.append((alias.name, ()))
+                    out.append((alias.name, (), lazy))
         elif isinstance(node, ast.ImportFrom):
             base = node.module or ""
             if node.level > 0:
@@ -310,7 +320,7 @@ def _extract_py_imports(txt: str, rel_posix: str, pkg_prefix: str = "") -> list[
                         for alias in node.names
                         if alias.name and alias.name != "*"
                     )
-                    out.append((_rootrel(base), subs))
+                    out.append((_rootrel(base), subs, lazy))
                 continue
             if base:
                 subs = tuple(
@@ -318,7 +328,13 @@ def _extract_py_imports(txt: str, rel_posix: str, pkg_prefix: str = "") -> list[
                     for alias in node.names
                     if alias.name and alias.name != "*"
                 )
-                out.append((base, subs))
+                out.append((base, subs, lazy))
+        else:
+            child_lazy = lazy or isinstance(node, _PY_FUNC_SCOPES)
+            for field in _PY_STMT_FIELDS:
+                children = getattr(node, field, None)
+                if isinstance(children, list):
+                    stack.extend((child, child_lazy) for child in children)
     return out
 
 
@@ -334,6 +350,38 @@ def _py_package_prefix(root: pathlib.Path) -> str:
             break
         cur = cur.parent
     return ".".join(reversed(names))
+
+
+def _extract_py_imports(txt: str, rel_posix: str, pkg_prefix: str = "") -> list[tuple[str, tuple[str, ...]]]:
+    """Return `(base_mod, (sub_candidates...))` tuples so `from pkg import submod` links
+    directly to `pkg/submod.py` without creating artificial star edges to `pkg/__init__.py`."""
+    return [(base, subs) for base, subs, _ in _extract_py_imports_scoped(txt, rel_posix, pkg_prefix)]
+
+
+def _py_import_targets(
+    txt: str,
+    rel_posix: str,
+    mod_to_idx: Mapping[str, int],
+    self_idx: int | None,
+    hits: Counter[int],
+    pkg_prefix: str = "",
+) -> set[int]:
+    """Add one hit per resolved Python import to `hits`; return the targets reached only by lazy imports."""
+    eager: set[int] = set()
+    lazy: set[int] = set()
+    for base, subs, is_lazy in _extract_py_imports_scoped(txt, rel_posix, pkg_prefix):
+        targets: list[int | None]
+        if not subs:
+            targets = [_resolve_py_target(base, mod_to_idx)]
+        else:
+            # Prefer exact submodule match; fall back to `base` only if `sub` is a symbol inside `base`.
+            targets = [mod_to_idx.get(sub) for sub in subs]
+            targets = [j if j is not None else _resolve_py_target(base, mod_to_idx) for j in targets]
+        for j in targets:
+            if j is not None and j != self_idx:
+                hits[j] += 1
+                (lazy if is_lazy else eager).add(j)
+    return lazy - eager
 
 
 def _resolve_py_target(target: str, mod_to_idx: Mapping[str, int]) -> int | None:
@@ -440,6 +488,7 @@ def build_code_graph(
     }
 
     js_cfg_finder = JsPathConfigFinder(root_p)
+    lazy_pairs: set[tuple[int, int]] = set()
 
     def _find_targets_for_file(fp: pathlib.Path, rel: str, self_idx: int | None) -> Counter[int]:
         hits: Counter[int] = Counter()
@@ -452,19 +501,9 @@ def build_code_graph(
                 return hits
         suf = fp.suffix.lower()
         if suf == ".py":
-            for base, subs in _extract_py_imports(txt, rel, py_prefix):
-                if not subs:
-                    j = _resolve_py_target(base, mod_to_idx)
-                    if j is not None and j != self_idx:
-                        hits[j] += 1
-                    continue
-                for sub in subs:
-                    # Prefer exact submodule match; fall back to `base` only if `sub` is a symbol inside `base`.
-                    j = mod_to_idx.get(sub)
-                    if j is None:
-                        j = _resolve_py_target(base, mod_to_idx)
-                    if j is not None and j != self_idx:
-                        hits[j] += 1
+            lazy_only = _py_import_targets(txt, rel, mod_to_idx, self_idx, hits, py_prefix)
+            if self_idx is not None:
+                lazy_pairs.update((self_idx, j) for j in lazy_only)
         elif suf in (".mjs", ".cjs", ".js", ".jsx", ".ts", ".tsx"):
             for raw_imp in _extract_js_runtime_imports(txt):
                 j = _resolve_rel_js(fp, raw_imp, by_res)
@@ -583,6 +622,7 @@ def build_code_graph(
         components=tuple(comps),
         isolated_indices=tuple(isolated),
         files_dropped=len(eligible) - len(all_fps),
+        lazy_edges=frozenset(p for p in lazy_pairs if p in dir_weights),
     )
 
 
@@ -816,21 +856,8 @@ def _pkg_bucket(rel_path: str) -> str:
     return parts[0]
 
 
-def find_rootless_cycles(graph: CodeGraph) -> dict[str, Any]:
-    """Tarjan SCC detector for symmetric ("rootless") dependency cycles in `graph.directed_edges`.
-
-    An acyclic DAG has an unambiguous root (Wave 0 -> Wave 1 -> Wave 2) and `asymmetry_ratio == 1.0`.
-    Strongly connected components of size >= 2 are rootless cycles that fuse modules into a single
-    coupled build clump; each cycle also names its lowest-weight feedback edge to cut.
-    """
-    n = len(graph.nodes)
-    if n == 0:
-        return {"cycle_count": 0, "asymmetry_ratio": 1.0, "cycles": []}
-
-    adj: list[list[tuple[int, float]]] = [[] for _ in range(n)]
-    for u, v, w in graph.directed_edges:
-        adj[u].append((v, w))
-
+def _tarjan_sccs(n: int, adj: Sequence[Sequence[tuple[int, float]]]) -> list[list[int]]:
+    """Strongly connected components of size >= 2, each sorted, largest first."""
     # Iterative Tarjan SCC (immune to Python recursion limits on huge repos)
     index_counter = 0
     indices = [-1] * n
@@ -880,9 +907,36 @@ def find_rootless_cycles(graph: CodeGraph) -> dict[str, Any]:
                         raw_sccs.append(sorted(comp))
 
     raw_sccs.sort(key=lambda c: (-len(c), c[0]))
+    return raw_sccs
+
+
+def find_rootless_cycles(graph: CodeGraph, *, include_lazy: bool = False) -> dict[str, Any]:
+    """Tarjan SCC detector for symmetric ("rootless") dependency cycles in `graph.directed_edges`.
+
+    An acyclic DAG has an unambiguous root (Wave 0 -> Wave 1 -> Wave 2) and `asymmetry_ratio == 1.0`.
+    Strongly connected components of size >= 2 are rootless cycles that fuse modules into a single
+    coupled build clump; each cycle also names its lowest-weight feedback edge to cut.
+
+    Edges in `graph.lazy_edges` (reached only by function-local Python imports) do not run at import
+    time, so by default they do not form `cycles`; loops that close only through them are reported
+    apart as `lazy_cycles` at severity "low". `include_lazy=True` counts every edge as before.
+    """
+    n = len(graph.nodes)
+    if n == 0:
+        return {
+            "cycle_count": 0, "asymmetry_ratio": 1.0, "cycles": [],
+            "lazy_cycle_count": 0, "lazy_cycles": [],
+        }
+
+    lazy = frozenset() if include_lazy else graph.lazy_edges
+    adj: list[list[tuple[int, float]]] = [[] for _ in range(n)]
+    for u, v, w in graph.directed_edges:
+        if (u, v) not in lazy:
+            adj[u].append((v, w))
+
     cycle_edge_count = 0
     cycles_out: list[dict[str, Any]] = []
-    for comp in raw_sccs:
+    for comp in _tarjan_sccs(n, adj):
         cset = set(comp)
         internal_edges = [
             (w, graph.nodes[u], graph.nodes[v])
@@ -901,8 +955,32 @@ def find_rootless_cycles(graph: CodeGraph) -> dict[str, Any]:
                 "weakest_feedback_edge": (
                     {"src": weakest[1], "dst": weakest[2], "weight": weakest[0]} if weakest else None
                 ),
+                "severity": "medium",
             }
         )
+
+    lazy_out: list[dict[str, Any]] = []
+    if lazy:
+        full_adj: list[list[tuple[int, float]]] = [[] for _ in range(n)]
+        for u, v, w in graph.directed_edges:
+            full_adj[u].append((v, w))
+        eager_sets = {frozenset(c["files"]) for c in cycles_out}
+        for comp in _tarjan_sccs(n, full_adj):
+            files = [graph.nodes[i] for i in comp]
+            if frozenset(files) in eager_sets:
+                continue
+            cset = set(comp)
+            lazy_in = sorted(
+                (graph.nodes[u], graph.nodes[v]) for u in comp for v, _ in full_adj[u] if v in cset and (u, v) in lazy
+            )
+            lazy_out.append(
+                {
+                    "size": len(comp),
+                    "files": files,
+                    "lazy_edges": [{"src": a, "dst": b} for a, b in lazy_in],
+                    "severity": "low",
+                }
+            )
 
     total_dir = len(graph.directed_edges)
     asymmetry_ratio = round(1.0 - (cycle_edge_count / total_dir), 4) if total_dir > 0 else 1.0
@@ -911,6 +989,8 @@ def find_rootless_cycles(graph: CodeGraph) -> dict[str, Any]:
         "cycle_nodes": sum(c["size"] for c in cycles_out),
         "asymmetry_ratio": max(0.0, asymmetry_ratio),
         "cycles": cycles_out,
+        "lazy_cycle_count": len(lazy_out),
+        "lazy_cycles": lazy_out,
     }
 
 
@@ -1202,6 +1282,7 @@ def _finalize_code_graph(
     test_nodes: tuple[str, ...],
     dir_weights: Mapping[tuple[int, int], float],
     test_to_src: dict[str, tuple[str, ...]],
+    lazy_pairs: set[tuple[int, int]] | None = None,
 ) -> CodeGraph:
     n = len(nodes)
     undir_weights: dict[tuple[int, int], float] = defaultdict(float)
@@ -1249,6 +1330,7 @@ def _finalize_code_graph(
         test_to_src=test_to_src,
         components=tuple(comps),
         isolated_indices=tuple(isolated),
+        lazy_edges=frozenset(p for p in (lazy_pairs or ()) if dir_weights.get(p, 0.0) > 0.0 and p[0] != p[1]),
     )
 
 
@@ -1321,6 +1403,8 @@ def build_code_graph_from_sources(
         if 1 <= len(owners) <= 2
     }
 
+    lazy_pairs: set[tuple[int, int]] = set()
+
     def _find_targets_in_memory(rel: str, txt: str, self_idx: int | None) -> Counter[int]:
         hits: Counter[int] = Counter()
         pp = pathlib.PurePosixPath(rel.replace("\\", "/"))
@@ -1329,18 +1413,9 @@ def build_code_graph_from_sources(
         runtime_js_targets: set[int] = set()
         type_only_js_syms: set[str] = set()
         if suf == ".py":
-            for base, subs in _extract_py_imports(txt, pp.as_posix()):
-                if not subs:
-                    j = _resolve_py_target(base, mod_to_idx)
-                    if j is not None and j != self_idx:
-                        hits[j] += 1
-                    continue
-                for sub in subs:
-                    j = mod_to_idx.get(sub)
-                    if j is None:
-                        j = _resolve_py_target(base, mod_to_idx)
-                    if j is not None and j != self_idx:
-                        hits[j] += 1
+            lazy_only = _py_import_targets(txt, pp.as_posix(), mod_to_idx, self_idx, hits)
+            if self_idx is not None:
+                lazy_pairs.update((self_idx, j) for j in lazy_only)
         elif suf in (".mjs", ".cjs", ".js", ".jsx", ".ts", ".tsx"):
             def _resolve_in_mem_js(raw_imp: str) -> int | None:
                 cand_base = str(pp.parent.joinpath(raw_imp))
@@ -1434,7 +1509,7 @@ def build_code_graph_from_sources(
                     break
         test_to_src[trel] = tuple(sorted(nodes[j] for j in hits))
 
-    return _finalize_code_graph(root, nodes, test_nodes, dir_weights, test_to_src)
+    return _finalize_code_graph(root, nodes, test_nodes, dir_weights, test_to_src, lazy_pairs)
 
 
 def _build_symbol_graph(

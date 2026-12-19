@@ -355,6 +355,7 @@ def run_repo_xray(
                 "dependency_cycles": spectral["rootless_cycles"]["cycle_count"],
                 "cycle_nodes": spectral["rootless_cycles"]["cycle_nodes"],
                 "top_cycles": spectral["rootless_cycles"]["top_cycles"][:3],
+                "lazy_dependency_cycles": spectral["rootless_cycles"].get("lazy_cycle_count", 0),
                 "load_bearing_core": spectral["global_nodal_spine"][:5],
                 "untested_hubs_count": spectral["open_triads_count"],
                 "untested_hubs": spectral["open_triads"][:6],
@@ -421,6 +422,10 @@ def format_xray_report(report: Mapping[str, Any]) -> str:
             cut = cyc.get("weakest_feedback_edge")
             cut_txt = f" | cut: {cut['src']} -> {cut['dst']}" if cut else ""
             lines.append(f"     - [{cyc['size']} files] {chain}{cut_txt}")
+        if a.get("lazy_dependency_cycles"):
+            lines.append(
+                f"   Lazy-import loops : {a['lazy_dependency_cycles']} (low: closed only by function-local imports)"
+            )
         if a["load_bearing_core"]:
             core_str = ", ".join(f"{x['file']} (deg {x['degree']})" for x in a["load_bearing_core"][:4])
             lines.append(f"   Load-bearing core : {core_str}")
