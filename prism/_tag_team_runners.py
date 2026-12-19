@@ -75,7 +75,15 @@ _CODEX_MODEL_PRICING_PER_1M: dict[str, tuple[float, float, float]] = {
 _ALLOWED_CODEX_SANDBOX_MODES: frozenset[str] = frozenset({"read-only", "workspace-write"})
 _TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _CODEX_MCP_TABLE_RE = re.compile(r"^\s*\[mcp_servers\.([A-Za-z0-9_-]+)\]\s*$")
-_WORKER_FAULT_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?verdict\s*[:=]\s*\*{0,2}FAULT\b")
+# A worker's handoff line `verdict: FAULT` in any markdown the prompt's free-form handoff allows:
+# indent/blockquote, a table cell, a heading or list marker (`-`, `*`, `+`, `1.`), emphasis or
+# code ticks around the label and/or the value (`**verdict:** FAULT`, `**verdict**: FAULT`,
+# `verdict: **FAULT**`), and `:`, `=`, `(` or a table `|` as the separator. Anchored at line
+# start so prose mentioning a verdict mid-sentence is not read as one.
+_WORKER_FAULT_RE = re.compile(
+    r"(?im)^[ \t>]*(?:\|[ \t]*)?(?:(?:\#{1,6}|[-*+]|\d+[.)])[ \t]+)?"
+    r"[*_`]*verdict[*_`]*[ \t]*[:=(|][*_`\t ]*FAULT\b"
+)
 
 
 @dataclass

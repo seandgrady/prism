@@ -30,7 +30,10 @@ using Reiss & McPherson DSP primitives from `prism.dsp_fx` and `prism.log_filter
      isolated zero-`.env` git worktrees, hard-refusing volatile `/tmp/`), plus a
      `tag-team relay` baton generator verifying zero overlapping edits across workers.
   5. **Safe by Default**:
-     `plan`, `brief`, `status`, `relay`, and `mcp-config` are strictly read-only.
+     `plan`, `brief`, `status`, `relay`, and `mcp-config` are strictly read-only
+     (`relay` writes only `baton.md`/`baton.json` into the state dir). `relay` exits 0 clean,
+     1 baton built but a worker failed/declared FAULT or never reported, 2 no baton,
+     3 baton built with a write-integrity breach; `--ok-if-built` maps 1 and 3 to 0.
      `run` defaults to dry-run and only spawns subprocesses when `--exec` is explicitly set.
 """
 from __future__ import annotations
@@ -690,6 +693,43 @@ def run_tag_team(
 
 run_swarm = run_tag_team
 
+# `tag-team relay` exit codes. A non-zero code from 0/1/3 still means `baton.md` + `baton.json`
+# were written; only 2 means there is no baton.
+RELAY_EXIT_CLEAN = 0      # baton built; every planned worker reported OK; writes disjoint and in scope
+RELAY_EXIT_WORKERS = 1    # baton built; a worker FAILed (incl. a declared FAULT verdict) or never reported
+RELAY_EXIT_NO_BATON = 2   # no baton: board.jsonl missing/unreadable or bad arguments
+RELAY_EXIT_WRITES = 3     # baton built; write integrity breach (overlap, out-of-scope, unverified writable)
+_RELAY_EXIT_EPILOG = (
+    "exit codes: 0 baton built, all workers OK, writes clean; "
+    "1 baton built, a worker FAILed/declared FAULT or never reported; "
+    "2 no baton (board missing or unreadable); "
+    "3 baton built, write integrity breach (overlap, out-of-scope or unverified writes; outranks 1). "
+    "--ok-if-built maps 1 and 3 to 0."
+)
+
+
+def _relay_exit_code(baton: Mapping[str, Any]) -> tuple[int, str]:
+    """Classify a built baton into a relay exit code plus a one-line reason (empty when clean)."""
+    if baton.get("overlapping_writes") or baton.get("out_of_scope_writes") or baton.get("unverified_writable_workers"):
+        parts = []
+        if baton.get("overlapping_writes"):
+            parts.append(f"overlapping writes {sorted(baton['overlapping_writes'])}")
+        if baton.get("out_of_scope_writes"):
+            parts.append(f"out-of-scope writes by {sorted(baton['out_of_scope_writes'])}")
+        if baton.get("unverified_writable_workers"):
+            parts.append(f"unverified writable workers {list(baton['unverified_writable_workers'])}")
+        return RELAY_EXIT_WRITES, "; ".join(parts)
+    failed = [str(r.get("worker_id")) for r in baton.get("workers", ()) if not r.get("ok")]
+    missing = int(baton.get("missing_worker_count", 0) or 0)
+    if failed or missing or not baton.get("ok", False):
+        parts = []
+        if failed:
+            parts.append(f"workers FAIL: {', '.join(failed)}")
+        if missing:
+            parts.append(f"{missing} of {baton.get('expected_workers', '?')} planned workers never reported")
+        return RELAY_EXIT_WORKERS, "; ".join(parts) or "baton not ok"
+    return RELAY_EXIT_CLEAN, ""
+
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
@@ -740,9 +780,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_run.add_argument("--worktree-base", default=None, help="Persistent non-/tmp base dir for isolated zero-.env git worktrees.")
     p_run.add_argument("--state-dir", default=None, help="Directory for board.jsonl, prism-mcp config, logs, and baton.md.")
 
-    p_relay = sub.add_parser("relay", help="Build compact <600-tok Tag-Team handoff baton from a completed run dir.")
+    p_relay = sub.add_parser(
+        "relay", help="Build compact <600-tok Tag-Team handoff baton from a completed run dir.", epilog=_RELAY_EXIT_EPILOG
+    )
     p_relay.add_argument("--state-dir", required=True, help="Path to .prism_tag_team/<run_id> containing board.jsonl.")
     p_relay.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_relay.add_argument("--ok-if-built", action="store_true", help="Exit 0 whenever the baton was built (2 still means no baton).")
 
     p_status = sub.add_parser("status", help="Inspect live/completed Tag-Team status & runner telemetry from board.jsonl.")
     p_status.add_argument("--state-dir", required=True, help="Path to .prism_tag_team/<run_id> containing board.jsonl.")
@@ -773,7 +816,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(json.dumps(baton, indent=2))
             else:
                 sys.stdout.write(baton["baton_md"])
-            return 0 if baton["ok"] else 1
+            code, why = _relay_exit_code(baton)
+            if code != RELAY_EXIT_CLEAN:
+                baton_path = Path(args.state_dir) / "baton.md"
+                shown = RELAY_EXIT_CLEAN if args.ok_if_built else code
+                sys.stderr.write(f"tag-team relay: baton built at {baton_path} (exit {shown}: {why})\n")
+                return shown
+            return code
 
         if args.subcmd == "status":
             st = inspect_tag_team_status(args.state_dir)
