@@ -2607,13 +2607,17 @@ class PrismMCPServer:
             for ev_lbl, src in sources_by_ev.items():
                 all_pd.extend(audit_source_phase_delta(src, ev_lbl, events=ev_by_ev_lbl.get(ev_lbl)))
             all_pd.sort(key=lambda f: (-f.phase_delta, f.path, f.start_line))
+            flagged_pd = [f for f in all_pd if f.severity != "aligned"]
             out_spec["audit"] = {
                 "mode": "phase_delta",
                 "scanned": len(all_pd),
+                "aligned": len(all_pd) - len(flagged_pd),
                 "critical_lies": sum(1 for f in all_pd if f.severity == "critical_lie"),
                 "mismatches": sum(1 for f in all_pd if f.severity == "mismatch"),
                 "drifts": sum(1 for f in all_pd if f.severity == "drift"),
-                "findings": [f.to_dict() for f in all_pd[:25]],
+                "findings_total": len(flagged_pd),
+                "truncated": len(flagged_pd) > 25,
+                "findings": [f.to_dict() for f in flagged_pd[:25]],
             }
         return out_spec
 

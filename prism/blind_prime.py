@@ -1331,7 +1331,8 @@ def format_phase_delta_report(findings: Sequence[PhaseDeltaFinding], *, top_k: i
     mismatches = [f for f in findings if f.severity == "mismatch"]
     out = [
         f"# PRISM NAME-VS-PRIME PHASE DELTA | scanned={len(findings)} symbols | "
-        f"critical_lie={len(critical)} | mismatch={len(mismatches)} | drift={len(flagged) - len(critical) - len(mismatches)}"
+        f"critical_lie={len(critical)} | mismatch={len(mismatches)} | drift={len(flagged) - len(critical) - len(mismatches)} | "
+        f"aligned={len(findings) - len(flagged)}"
     ]
     shown = findings[:top_k]
     if not shown:

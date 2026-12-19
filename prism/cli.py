@@ -234,6 +234,9 @@ def _resolve_guard_ledger(
     }
 
 
+_UNCAPPED = 1 << 62  # "no cap" for scanners whose max_findings is a plain slice bound
+
+
 def run_repo_xray(
     target: str | Path = ".",
     *,
@@ -258,9 +261,14 @@ def run_repo_xray(
         p: extract_llm_skeleton(src, p, reclassify_bands=False)
         for p, src in sources.items()
     }
-    non_atomic = scan_non_atomic_writes(sources, events_by_path, max_findings=10)
-    policy_scars = scan_policy_scars(sources, max_findings=10)
-    ast_defects = scan_python_defects(sources, max_findings=20, guard_ledger=active_ledger)
+    # Each scanner sorts all it finds and then slices, so scan uncapped once and cap here:
+    # the capped lists are unchanged and the uncapped length is the honest total.
+    non_atomic_all = scan_non_atomic_writes(sources, events_by_path, max_findings=_UNCAPPED)
+    policy_all = scan_policy_scars(sources, max_findings=_UNCAPPED)
+    ast_defects_all = scan_python_defects(sources, max_findings=_UNCAPPED, guard_ledger=active_ledger)
+    non_atomic = non_atomic_all[:10]
+    policy_scars = policy_all[:10]
+    ast_defects = ast_defects_all[:20]
 
     # Dependency graph spectral audit (for directories)
     spectral: dict[str, Any] | None = None
@@ -274,18 +282,21 @@ def run_repo_xray(
         )
 
     llm_active = bool(include_llm) if include_llm is not None else _detect_llm_repo(root, sources)
-    eval_scars: list[dict[str, Any]] = []
-    dataset_scars: list[dict[str, Any]] = []
+    eval_all: list[dict[str, Any]] = []
+    dataset_all: list[dict[str, Any]] = []
     yaml_saturation: dict[str, Any] | None = None
     if llm_active:
-        eval_scars = scan_eval_grader_scars(sources, max_findings=25, guard_ledger=active_ledger)
-        dataset_scars = scan_dataset_pipeline_scars(sources, max_findings=25)
+        eval_all = scan_eval_grader_scars(sources, max_findings=_UNCAPPED, guard_ledger=active_ledger)
+        dataset_all = scan_dataset_pipeline_scars(sources, max_findings=_UNCAPPED)
         if root.is_dir():
             tdir = _find_yaml_tasks_dir(root)
             if tdir is not None:
                 sat = audit_yaml_task_saturation(tdir)
                 if sat["total_yaml_tasks"] >= 5:
                     yaml_saturation = sat
+
+    eval_scars = eval_all[:25]
+    dataset_scars = dataset_all[:25]
 
     all_scars = [*eval_scars, *dataset_scars, *policy_scars, *non_atomic, *ast_defects]
     security_posture = assess_security_posture(
@@ -296,6 +307,18 @@ def run_repo_xray(
     )
     critical_count = sum(1 for s in all_scars if s.get("severity") == "critical")
     high_count = sum(1 for s in all_scars if s.get("severity") == "high")
+
+    shown_lists = {
+        "eval_grader_scars": (eval_all, eval_scars[:10]),
+        "dataset_pipeline_scars": (dataset_all, dataset_scars[:10]),
+        "policy_scars": (policy_all, policy_scars[:8]),
+        "non_atomic_writes": (non_atomic_all, non_atomic[:8]),
+        "ast_defect_scars": (ast_defects_all, ast_defects[:12]),
+    }
+    buckets = {
+        name: {"total": len(full), "shown": len(shown), "truncated": len(full) > len(shown)}
+        for name, (full, shown) in shown_lists.items()
+    }
 
     return {
         "target": str(root),
@@ -344,11 +367,10 @@ def run_repo_xray(
             "total": len(all_scars),
             "critical": critical_count,
             "high": high_count,
-            "eval_grader_scars": eval_scars[:10],
-            "dataset_pipeline_scars": dataset_scars[:10],
-            "policy_scars": policy_scars[:8],
-            "non_atomic_writes": non_atomic[:8],
-            "ast_defect_scars": ast_defects[:12],
+            "total_found": sum(b["total"] for b in buckets.values()),
+            "truncated": any(b["truncated"] for b in buckets.values()),
+            "buckets": buckets,
+            **{name: shown for name, (_full, shown) in shown_lists.items()},
             "eval_by_type": dict(Counter(s["scar_type"] for s in eval_scars)),
             "dataset_by_type": dict(Counter(s["scar_type"] for s in dataset_scars)),
             "ast_by_type": dict(Counter(s["scar_type"] for s in ast_defects)),
@@ -421,6 +443,11 @@ def format_xray_report(report: Mapping[str, Any]) -> str:
         lines.append(
             f"   ADR-0017 Ledger   : {gl.get('tallies_count', 0)} guard rule(s) tracked | disqualified (fail-visible): {dq_s}"
         )
+    buckets = s.get("buckets") or {}
+    if s.get("truncated"):
+        listed = min(12, sum(b["shown"] for b in buckets.values()))
+        cut = ", ".join(f"{name} {b['shown']}/{b['total']}" for name, b in buckets.items() if b["truncated"])
+        lines.append(f"   [TRUNCATED]       : listing {listed} of {s['total_found']} found ({cut})")
     if s["total"] == 0:
         lines.append("   Clean — zero deterministic reliability, security, eval, or dataset scars flagged.")
     else:
@@ -873,7 +900,19 @@ def _phase_delta_main(argv: Sequence[str] | None = None) -> int:
 
     all_findings.sort(key=lambda f: (-f.phase_delta, f.path, f.start_line))
     if args.as_json:
-        print(json.dumps({"scanned": len(all_findings), "findings": [f.to_dict() for f in all_findings]}, indent=2))
+        flagged = [f.to_dict() for f in all_findings if f.severity != "aligned"]
+        aligned = [f.to_dict() for f in all_findings if f.severity == "aligned"]
+        print(
+            json.dumps(
+                {
+                    "scanned": len(all_findings),
+                    "aligned": len(aligned),
+                    "findings": flagged,
+                    "aligned_symbols": aligned,
+                },
+                indent=2,
+            )
+        )
     else:
         print(format_phase_delta_report(all_findings, top_k=args.top))
     if args.fail_on_lie and any(f.severity == "critical_lie" for f in all_findings):
