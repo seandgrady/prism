@@ -202,6 +202,7 @@ def run_tag_team(
     skip_git_repo_check: bool = False,
     rollback_on_fail: bool = False,
     cancel_event: threading.Event | None = None,
+    continue_on_fault: bool = False,
 ) -> dict[str, Any]:
     """Execute (or dry-run) a `TagTeamPlan` with auto-wired `prism-mcp` + live telemetry.
 
@@ -215,6 +216,11 @@ def run_tag_team(
       to that worker's root (defaulting to `gpt-6.3-astra`), disables unrelated `~/.codex/config.toml`
       MCP servers under `strict_mcp=True`, writes `<worker>.codex.mcp.toml`, and parses
       `codex exec --json` JSONL telemetry into `board.jsonl`.
+
+    Stage N+1 runs only if every Stage N worker succeeded, and a worker that reports
+    `verdict: FAULT` counts as failed. `continue_on_fault=True` (opt-in, for review/bug-hunt
+    runs) lets later stages run when a stage's only failures are clean FAULT verdicts; a crash,
+    timeout or runner error still halts. The run stays `ok=False` either way.
     """
     wt_root: Path | None = validate_worktree_base(worktree_base, repo_root=plan.root) if worktree_base is not None else None
     eff_readonly = bool(readonly) if readonly is not None else (wt_root is None and permission_mode in (None, "plan", "dontAsk"))
@@ -334,6 +340,8 @@ def run_tag_team(
             "brief_tokens": plan.brief_tokens_total,
         },
     )
+
+    fault_only_ids: set[str] = set()  # workers that ran cleanly and reported `verdict: FAULT`
 
     def _run_one(w: TagTeamWorkerPlan, w_runner: str) -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -561,12 +569,14 @@ def run_tag_team(
             summary_excerpt = " ".join(comp_log["output"].splitlines()[:3])[:260]
             missing_structured = w_runner in ("claude", "codex") and worker_tel is None
             declared_fault = bool(_WORKER_FAULT_RE.search(raw_out or ""))
-            worker_ok = (
+            ran_clean = (
                 proc.returncode == 0
                 and not missing_structured
                 and not (worker_tel and worker_tel.get("is_error"))
-                and not declared_fault
             )
+            worker_ok = ran_clean and not declared_fault
+            if ran_clean and declared_fault:
+                fault_only_ids.add(w.worker_id)
             res: dict[str, Any] = {
                 "worker_id": w.worker_id,
                 "runner": w_runner,
@@ -650,8 +660,8 @@ def run_tag_team(
         if _is_cancelled() and len(results) < len(exec_workers):
             cancelled = True
             break
-        # Gate Stage N+1 on Stage N succeeding (enforces depends_on!)
-        if not all(r["ok"] for r in stage_res):
+        # Gate Stage N+1 on Stage N succeeding (enforces depends_on!); opt-in: a clean FAULT is a finding.
+        if not all(r["ok"] or (continue_on_fault and r["worker_id"] in fault_only_ids) for r in stage_res):
             halted_stage = st
             break
 
@@ -742,7 +752,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         p.add_argument("--root", default=".", help="Allowed repository root directory.")
         p.add_argument("--paths", nargs="+", required=True, help="Target files or directories inside --root.")
         p.add_argument("--task", required=True, help="High-level Tag-Team objective.")
-        p.add_argument("--workers", type=int, default=3, help="Target worker count (1-8, default 3).")
+        p.add_argument(
+            "--workers", type=int, default=3,
+            help="Target worker count (1-8, default 3), not an exact count: IMD isolation can split a "
+            "shard into extra workers in later stages (e.g. 3 -> 5 workers in 2 stages); `plan` shows the result.",
+        )
         p.add_argument("--budget", type=int, default=1600, help="Per-worker brief token budget (default 1600).")
         p.add_argument("--max-rounds", type=int, default=2, help="Per-worker circuit-breaker round cap (default 2).")
         p.add_argument("--max-files", type=int, default=20, help="Max target files discovered inside --paths (default 20).")
@@ -761,7 +775,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     p_run = sub.add_parser("run", help="Dispatch Triad (Claude + Codex/GPT-6.3 Astra) or single-runner Tag-Team via prism-mcp (dry-run unless --exec).")
     _add_common(p_run)
-    p_run.add_argument("--runner", choices=("triad", "claude", "gemini", "codex", "cmd"), default="triad")
+    p_run.add_argument(
+        "--runner", choices=("triad", "claude", "gemini", "codex", "cmd"), default="triad",
+        help="Default triad runs both the claude and codex CLIs, so it needs codex installed; "
+        "without codex use --runner claude (single runner).",
+    )
     p_run.add_argument("--cmd-template", default=None, help="Custom runner argv (required when --runner=cmd).")
     p_run.add_argument("--model", default=None, help="Model alias/name (Claude: sonnet/opus; Codex: astra/gpt-6.3-astra; Triad: 'opus,astra').")
     p_run.add_argument("--claude-model", default=None, help="Triad/Claude model override (e.g. opus, sonnet).")
@@ -775,6 +793,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_run.add_argument("--output-schema", default=None, help="Codex: optional JSON schema file path passed to --output-schema.")
     p_run.add_argument("--skip-git-repo-check", action="store_true", help="Codex: pass --skip-git-repo-check for non-git directories.")
     p_run.add_argument("--exec", dest="execute", action="store_true", help="Actually invoke runner subprocesses.")
+    p_run.add_argument(
+        "--continue-on-fault", action="store_true",
+        help="Review runs: a worker's 'verdict: FAULT' is a finding, so later stages still run "
+        "(a crash or timeout still halts; the run still exits 1). Default: any failure halts later stages.",
+    )
     p_run.add_argument("--concurrency", type=int, default=3, help="Max parallel workers per stage (default 3).")
     p_run.add_argument("--timeout", type=int, default=300, help="Per-worker timeout in seconds (default 300).")
     p_run.add_argument("--worktree-base", default=None, help="Persistent non-/tmp base dir for isolated zero-.env git worktrees.")
@@ -887,6 +910,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ephemeral=bool(args.ephemeral),
             output_schema_path=args.output_schema,
             skip_git_repo_check=bool(args.skip_git_repo_check),
+            continue_on_fault=bool(args.continue_on_fault),
         )
         if args.json or not args.execute:
             print(json.dumps(res, indent=2))

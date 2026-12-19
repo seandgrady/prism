@@ -109,6 +109,12 @@ From `prism` (standalone or paired with [`sealed-programmable-linux`](https://gi
 # 1. Run default Triad audit (Claude + GPT-6.3 Astra together over prism-mcp)
 python3 -m prism.tag_team run --root /path/to/repo --paths file_a.py --workers 1 --exec \
   --task "Adversarial correctness and security review"
+#    The default --runner triad needs both the `claude` and `codex` CLIs on PATH;
+#    without codex, add `--runner claude` for a single-runner run.
+#    --workers is a target, not a count: IMD isolation can split shards into extra
+#    workers in later stages (`tag_team plan` shows the result before you --exec).
+#    A worker reporting `verdict: FAULT` halts later stages by default; for a bug hunt,
+#    where a FAULT is a finding, add `--continue-on-fault` so every stage still runs.
 
 # 2. Run an airgapped untrusted workload inside SPL (works on Linux x86_64/arm64 & macOS via --backend auto)
 python3 /path/to/sealed-programmable-linux/spl-host/spl_host_v2.py run-job \
