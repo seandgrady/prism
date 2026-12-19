@@ -8,6 +8,7 @@ helpers, and per-call lexical scopes into a single ``_PythonFlowState`` object.
 from __future__ import annotations
 
 import ast
+import unicodedata
 from typing import Any
 
 from prism._defects_regex import _comment_noqa_s506_lines, _ruamel_yaml_ctor_safety
@@ -22,6 +23,21 @@ __all__ = [
 ]
 
 _TRY_TYPES: tuple[type, ...] = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+
+
+def _source_may_use_tarfile(src: str) -> bool:
+    """Cheap text gate for ``analyze_tarfile_scopes``: False only when it must return empty sets.
+
+    Every exact handle, filter import and safe ``extraction_filter`` value is bound through the
+    name ``tarfile``, and every recorded call is ``.extract``/``.extractall``; a source lacking
+    either word (after NFKC, which Python applies to identifiers) cannot produce a result.
+    """
+    if "tarfile" in src and "extract" in src:
+        return True
+    if src.isascii():
+        return False
+    norm = unicodedata.normalize("NFKC", src)
+    return "tarfile" in norm and "extract" in norm
 _BASE_SAFE_YAML_LOADERS: frozenset[str] = frozenset({"SafeLoader", "CSafeLoader", "BaseLoader", "CBaseLoader"})
 _STDLIB_LOGGING_HANDLERS: frozenset[str] = frozenset(
     {
@@ -1835,10 +1851,11 @@ class _PythonFlowState:
             sys_exception_aliases=self.sys_exception_aliases,
             sys_mod_aliases=self.sys_mod_aliases,
         )
-        tar_res = analyze_tarfile_scopes(self.tree, _TRY_TYPES)
-        self.exact_tarfile_extract_call_ids = tar_res.exact_extract_call_ids
-        self.exact_tarfile_extractall_call_ids = tar_res.exact_extractall_call_ids
-        self.pep706_filtered_extract_call_ids = tar_res.pep706_filtered_extract_call_ids
+        if _source_may_use_tarfile(self.src):
+            tar_res = analyze_tarfile_scopes(self.tree, _TRY_TYPES)
+            self.exact_tarfile_extract_call_ids = tar_res.exact_extract_call_ids
+            self.exact_tarfile_extractall_call_ids = tar_res.exact_extractall_call_ids
+            self.pep706_filtered_extract_call_ids = tar_res.pep706_filtered_extract_call_ids
         self._propagate_safe_yaml_loaders()
         self._collect_unreachable_bare_raises()
         self._walk_scope_for_calls(
