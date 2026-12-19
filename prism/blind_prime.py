@@ -1090,6 +1090,18 @@ DATA_HOMONYMS: Mapping[str, str] = {
     "schedule": "CONTROL_ORCH",  # a timetable
 }
 
+# Name tokens that turn a homonym anywhere in the same name back into a claim: `check_signature`
+# and `run_sql` say the body checks or runs something, so a pure body there is still a lie.
+HOMONYM_ACTION_VERBS: frozenset[str] = frozenset(
+    {"check", "verify", "validate", "run", "execute", "exec", "perform", "apply", "invoke"}
+)
+
+# Homonyms that, as the first token of a name, are its verb and keep their claim (`sign`,
+# `sign_payload`), unless the next token is one of the listed particles (`sign_in_line`).
+HOMONYM_LEADING_VERBS: Mapping[str, frozenset[str]] = {
+    "sign": frozenset({"in", "up", "out", "off", "on"}),
+}
+
 # Bands `audit_source_phase_delta` skips unless `include_tests=True`: a test's name is a sentence
 # about behaviour, not a claim about what its fixture-heavy body does.
 PHASE_DELTA_SKIP_BANDS: tuple[str, ...] = ("UNIT", "INTEGRATION")
@@ -1119,11 +1131,26 @@ def _normalize_vec(scores: Mapping[str, float]) -> dict[str, float]:
 
 
 def _homonyms_to_drop(morphemes: Sequence[str]) -> frozenset[str]:
-    """`DATA_HOMONYMS` tokens in `morphemes` whose facet no non-homonym token also claims."""
+    """`DATA_HOMONYMS` tokens in `morphemes` that name data, not an action.
+
+    None if the name holds a `HOMONYM_ACTION_VERBS` token; never a `HOMONYM_LEADING_VERBS` token
+    that leads the name (unless a particle follows it), nor one whose facet a non-homonym token
+    of the name also claims.
+    """
+    if not morphemes or any(t in HOMONYM_ACTION_VERBS for t in morphemes):
+        return frozenset()
+    lead = morphemes[0]
+    keep_lead = lead in HOMONYM_LEADING_VERBS and (
+        len(morphemes) < 2 or morphemes[1] not in HOMONYM_LEADING_VERBS[lead]
+    )
     other_facets = {
         _NAME_MORPHEME_FACETS[t][0] for t in morphemes if t in _NAME_MORPHEME_FACETS and t not in DATA_HOMONYMS
     }
-    return frozenset(t for t in morphemes if t in DATA_HOMONYMS and DATA_HOMONYMS[t] not in other_facets)
+    return frozenset(
+        t
+        for t in morphemes
+        if t in DATA_HOMONYMS and DATA_HOMONYMS[t] not in other_facets and not (keep_lead and t == lead)
+    )
 
 
 def _name_prior_vector(

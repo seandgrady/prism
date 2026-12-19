@@ -20,6 +20,8 @@ import pytest
 from prism.blind_prime import (
     _NAME_MORPHEME_FACETS,
     DATA_HOMONYMS,
+    HOMONYM_ACTION_VERBS,
+    HOMONYM_LEADING_VERBS,
     PHASE_DELTA_SKIP_BANDS,
     analyze_name_prime_delta,
     audit_source_phase_delta,
@@ -47,6 +49,14 @@ STILL_LIES = [
     ("fetch_remote_metrics", "def fetch_remote_metrics(a, b):\n    return a + b\n", "CLAIM_MISSING_NET_SINK"),
     # a body that is not pure keeps the homonym's claim (here: hidden delete)
     ("get_signature", "def get_signature(p):\n    import shutil\n    shutil.rmtree(p)\n    return True\n", "HIDDEN_DESTRUCTIVE_SIDE_EFFECT"),
+    # an action verb in the name turns a homonym back into a claim (HOMONYM_ACTION_VERBS)
+    ("check_signature", "def check_signature(sig, expected):\n    return sig == expected\n", "CLAIM_MISSING_AUTH_SINK"),
+    ("execute_sql", "def execute_sql(q, args):\n    return (q, args)\n", "CLAIM_MISSING_STORE_SINK"),
+    ("run_sql", "def run_sql(q):\n    return q.strip()\n", "CLAIM_MISSING_STORE_SINK"),
+    ("verify_signature", "def verify_signature(sig, expected):\n    return sig == expected\n", "CLAIM_MISSING_AUTH_SINK"),
+    # a homonym that leads the name as its verb still claims (HOMONYM_LEADING_VERBS)
+    ("sign", "def sign(data, key):\n    return data + key\n", "CLAIM_MISSING_AUTH_SINK"),
+    ("sign_payload", "def sign_payload(p):\n    return p\n", "CLAIM_MISSING_AUTH_SINK"),
 ]
 
 
@@ -77,6 +87,18 @@ def test_homonym_table_matches_the_name_table() -> None:
         assert _NAME_MORPHEME_FACETS[tok][0] == facet, tok
     # Strong security words are never homonyms.
     assert not {"jwt", "password", "secret", "encrypt", "decrypt", "hmac", "oauth"} & set(DATA_HOMONYMS)
+
+
+def test_homonym_verb_tables() -> None:
+    # A leading verb must be a homonym (otherwise it already claims); an action verb never is one.
+    assert set(HOMONYM_LEADING_VERBS) <= set(DATA_HOMONYMS)
+    assert not HOMONYM_ACTION_VERBS & set(DATA_HOMONYMS)
+    # Each action verb keeps every homonym's claim beside a pure body.
+    for verb in sorted(HOMONYM_ACTION_VERBS):
+        for tok, facet in DATA_HOMONYMS.items():
+            name = f"{verb}_{tok}"
+            f = analyze_name_prime_delta(name, f"def {name}(a, b):\n    return a == b\n", path="acme/foo.py")
+            assert f.severity != "aligned", (name, f.explanation)
 
 
 TEST_SRC = (
