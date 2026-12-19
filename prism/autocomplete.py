@@ -732,10 +732,12 @@ def scan_open_triads(
     include_subdirs: Sequence[str] | None = None,
     min_degree: int = 4,
     max_findings: int = 12,
+    max_files: int = 2000,
 ) -> list[dict[str, Any]]:
     """Stage-1 Open-Triad Scanner: flag load-bearing production modules (`degree >= min_degree`)
-    that have ZERO direct or transitive test coverage (missing the `Test` vertex of their triad)."""
-    graph = build_code_graph(root, include_subdirs=include_subdirs)
+    that have ZERO direct or transitive test coverage (missing the `Test` vertex of their triad).
+    When the `max_files` cap truncated the graph, each finding carries `graph_files_dropped`."""
+    graph = build_code_graph(root, include_subdirs=include_subdirs, max_files=max_files)
     if not graph.test_nodes:
         return []
     fwd: dict[int, list[int]] = {}
@@ -772,6 +774,9 @@ def scan_open_triads(
                     "detail": f"Load-bearing module ({deg} static couplings) has 0 direct or transitive test coverage",
                 }
             )
+    if graph.files_dropped:
+        for r in findings:
+            r["graph_files_dropped"] = graph.files_dropped
     findings.sort(key=lambda r: (-r["degree"], r["file"]))
     return findings[:max_findings]
 

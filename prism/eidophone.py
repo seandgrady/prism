@@ -119,6 +119,7 @@ class CodeGraph:
     test_to_src: Mapping[str, tuple[str, ...]]  # test_rel -> directly imported/referenced src_rels
     components: tuple[tuple[int, ...], ...]  # connected components of `nodes` sorted desc by size
     isolated_indices: tuple[int, ...]  # zero-degree source nodes
+    files_dropped: int = 0  # graph-eligible files the `max_files` cap left out (0 = complete)
 
 
 def _is_test_rel(rel: str) -> bool:
@@ -221,10 +222,22 @@ def _extract_swift_declared_types(txt: str, stem: str) -> set[str]:
     return syms
 
 
-def _iter_repo_files(
+def _cap_repo_files(root: pathlib.Path, found: list[pathlib.Path], max_files: int) -> list[pathlib.Path]:
+    """Keep at most `max_files` of the sorted `found`, test files first: a test dropped by the cap
+    turns every hub it covers into a false 'untested' finding, while a dropped source file only
+    leaves the graph smaller. Within each group the alphabetical order still decides."""
+    if len(found) <= max_files:
+        return found
+    is_test = [_is_test_rel(p.relative_to(root).as_posix()) for p in found]
+    tests = [i for i, t in enumerate(is_test) if t]
+    srcs = [i for i, t in enumerate(is_test) if not t]
+    keep = sorted((tests + srcs)[:max_files])
+    return [found[i] for i in keep]
+
+
+def _find_repo_files(
     root: pathlib.Path,
     include_subdirs: Sequence[str] | None,
-    max_files: int,
 ) -> list[pathlib.Path]:
     bases = [root / s for s in include_subdirs] if include_subdirs else [root]
     found: list[pathlib.Path] = []
@@ -246,7 +259,7 @@ def _iter_repo_files(
             seen.add(res)
             found.append(fp)
     found.sort(key=lambda p: p.relative_to(root).as_posix())
-    return found[:max_files]
+    return found
 
 
 def _py_mod_name(rel_posix: str) -> str:
@@ -317,9 +330,13 @@ def build_code_graph(
 ) -> CodeGraph:
     """Build directed + undirected dependency graph across Python, JS/TS/MJS, C/C++, and Rust."""
     root_p = pathlib.Path(root).resolve()
-    all_fps = _iter_repo_files(root_p, include_subdirs, max_files=max_files)
+    found_main = _find_repo_files(root_p, include_subdirs)
+    eligible = {p.resolve() for p in found_main}
+    all_fps = _cap_repo_files(root_p, found_main, max_files)
     if test_subdirs:
-        extra_tests = _iter_repo_files(root_p, test_subdirs, max_files=max_files)
+        found_tests = _find_repo_files(root_p, test_subdirs)
+        eligible.update(p.resolve() for p in found_tests)
+        extra_tests = _cap_repo_files(root_p, found_tests, max_files)
         seen_all = {p.resolve() for p in all_fps}
         for fp in extra_tests:
             if fp.resolve() not in seen_all:
@@ -504,6 +521,7 @@ def build_code_graph(
         test_to_src=test_to_src,
         components=tuple(comps),
         isolated_indices=tuple(isolated),
+        files_dropped=len(eligible) - len(all_fps),
     )
 
 
