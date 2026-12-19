@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import platform
 import random
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -18,6 +20,7 @@ from lab.gex_3space import (
     binary_byte_octave_spectrum,
     clean_assembly,
     extract_python_bytecode_bytes,
+    extract_text_words_from_objdump,
     extract_wasm_sections,
     format_report,
     main,
@@ -309,3 +312,124 @@ print('SELF_CONTAINED_OK')
         check=True,
     )
     assert "SELF_CONTAINED_OK" in proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# x86_64 hosts: GNU objdump continuation lines, emsdk wasm-dis, ISA labels
+# ---------------------------------------------------------------------------
+
+# GNU objdump prints at most 7 bytes per line; a longer instruction continues on
+# a line with an address and bytes but no mnemonic.
+_GNU_X86_DUMP = (
+    "\n"
+    "acme.o:     file format elf64-x86-64\n"
+    "\n"
+    "\n"
+    "Disassembly of section .text:\n"
+    "\n"
+    "0000000000000000 <foo>:\n"
+    "   0:\tf3 0f 1e fa          \tendbr64\n"
+    "   4:\t48 b8 88 77 66 55 44 \tmovabs $0x1122334455667788,%rax\n"
+    "   b:\t33 22 11 \n"
+    "   e:\t48 89 87 20 03 00 00 \tmov    %rax,0x320(%rdi)\n"
+    "  15:\tc3                   \tret\n"
+)
+
+
+def test_parse_objdump_keeps_x86_continuation_bytes():
+    words, raw = parse_objdump_text_words(_GNU_X86_DUMP)
+    assert words == []
+    assert raw == bytes.fromhex("f30f1efa" "48b8887766554433" "2211" "48898720030000" "c3")
+    assert len(raw) == 0x16
+
+
+def test_parse_objdump_arm64_listing_parse_is_unchanged():
+    # An ARM64 listing keeps its earlier parse exactly, odd byte-only lines included
+    # (the x86 continuation rule applies only to listings with no ARM64 word line).
+    arm_dump = (
+        "acme.o: file format mach-o arm64\n"
+        "0000000000000000 <_foo>:\n"
+        "       0: d10083ff  sub sp, sp, #0x20\n"
+        "       4: 00 00\n"
+        "       8: d65f03c0  ret\n"
+    )
+    words, raw = parse_objdump_text_words(arm_dump)
+    assert words == [0xD10083FF, 0xD65F03C0]
+    assert raw == (0xD10083FF).to_bytes(4, "little") + b"\x00" + (0xD65F03C0).to_bytes(4, "little")
+
+
+@pytest.mark.skipif(
+    not (shutil.which("cc") and shutil.which("objdump") and platform.machine().lower() in {"x86_64", "amd64"}),
+    reason="needs a C compiler and objdump on an x86_64 host",
+)
+def test_x86_text_bytes_match_section_size(tmp_path):
+    src = tmp_path / "acme.c"
+    src.write_text("long foo(long *p) { p[100] = 0x1122334455667788L; return p[3] + 0x123456789aL; }\n")
+    obj = tmp_path / "acme.o"
+    subprocess.run(["cc", "-O1", "-c", str(src), "-o", str(obj)], check=True)
+    headers = subprocess.check_output(["objdump", "-h", str(obj)], text=True)
+    sizes = [int(ln.split()[2], 16) for ln in headers.splitlines() if ln.split()[1:2] == [".text"]]
+    _, raw = extract_text_words_from_objdump(obj)
+    assert sizes and len(raw) == sizes[0]
+
+
+def _make_exe(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_find_wasm_dis_in_emsdk_tree(tmp_path, monkeypatch):
+    import lab.gex_3space as m
+
+    monkeypatch.setattr(m, "_HOMEBREW_WASM_DIS", (), raising=False)
+    empty = tmp_path / "empty_path"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    monkeypatch.delenv("EMSDK", raising=False)
+    assert m._find_wasm_dis() is None
+
+    emsdk = tmp_path / "emsdk"
+    tool = _make_exe(emsdk / "upstream" / "bin" / "wasm-dis")
+    monkeypatch.setenv("EMSDK", str(emsdk))
+    assert m._find_wasm_dis() == str(tool)
+
+    # emsdk_env not sourced, but emcc on PATH: binaryen sits beside it in <emsdk>/upstream/bin
+    monkeypatch.delenv("EMSDK", raising=False)
+    _make_exe(emsdk / "upstream" / "emscripten" / "emcc")
+    monkeypatch.setenv("PATH", str(emsdk / "upstream" / "emscripten"))
+    assert Path(m._find_wasm_dis()).resolve() == tool.resolve()
+
+    # A wasm-dis on PATH still wins
+    on_path = _make_exe(tmp_path / "bin" / "wasm-dis")
+    monkeypatch.setenv("PATH", str(on_path.parent))
+    assert m._find_wasm_dis() == str(on_path)
+
+
+_ARM_REPORT = {
+    "name": "acme",
+    "space2_machine": {"asm": {"insns": 1234, "branches": 12, "calls": 3, "indirect_rtti": 1,
+                               "token_entropy": 4.5, "bnd_pct": 20.0}},
+    "space3_binary": {"native_text": {"bytes": 4096, "words": 1024, "obj_bytes": 9000,
+                                      "byte_entropy": 5.25, "period4_peak": 17.5, "src_to_text_ratio": 2.0}},
+}
+
+
+def test_format_report_arm64_is_unchanged():
+    assert format_report(_ARM_REPORT) == (
+        "=== PRISM 3-SPACE SPECTROSCOPY: acme ===\n"
+        "Space 2 (ARM/ASM)  : 1,234 insns | br=12 calls=3 rtti=1 | H=4.500 b | BND=20.0%\n"
+        "Space 3 (Native)   : .text=4,096 B (1,024 words) | .o=9,000 B | H_by=5.250 b | P4=17.50 | src/txt=2.00x"
+    )
+
+
+def test_format_report_labels_x86_and_drops_word_count():
+    rep = json.loads(json.dumps(_ARM_REPORT))
+    rep["space3_binary"]["native_text"]["words"] = 0
+    rep["space3_binary"]["native_text"]["period4_peak"] = 1.02
+    text = format_report(rep)
+    assert "ARM" not in text
+    assert "words" not in text
+    assert "Space 2 (x86/ASM)  : 1,234 insns" in text
+    assert "Space 3 (x86)      : .text=4,096 B | .o=9,000 B | H_by=5.250 b | P4=1.02 | src/txt=2.00x" in text

@@ -20,6 +20,7 @@ import argparse
 import dis
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -95,6 +96,9 @@ _ASM_LABEL_RX = re.compile(r"^\s*[A-Za-z0-9_$.]+:\s*$")
 _OBJDUMP_ARM64_RX = re.compile(r"^\s*[0-9a-fA-F]+:\s+([0-9a-fA-F]{8})\s+\S")
 # x86_64 objdump:           "   0: 55 48 89 e5  push rbp"
 _OBJDUMP_X86_RX = re.compile(r"^\s*[0-9a-fA-F]+:\s+((?:[0-9a-fA-F]{2}\s+)+)\s*\S")
+# GNU objdump prints at most 7 bytes per line; a longer x86 instruction continues on
+# lines that carry an address and bytes but no mnemonic: "   b: 33 22 11 "
+_OBJDUMP_X86_CONT_RX = re.compile(r"^\s*[0-9a-fA-F]+:\s+((?:[0-9a-fA-F]{2}[ \t]+)*[0-9a-fA-F]{2})\s*$")
 
 
 # ---------------------------------------------------------------------------
@@ -133,16 +137,28 @@ def asm_structural_counts(asm_lines: Sequence[str]) -> dict[str, int]:
 
 
 def parse_objdump_text_words(objdump_output: str) -> tuple[list[int], bytes]:
-    """Parse 32-bit machine words (ARM64) and raw `.text` bytes from `objdump -d` output."""
+    """Parse 32-bit machine words (ARM64) and raw `.text` bytes from `objdump -d` output.
+
+    A listing with no ARM64 word line is read as x86: its byte-only continuation
+    lines (GNU objdump wraps instructions longer than 7 bytes) count in full.
+    An ARM64 listing is parsed exactly as before.
+    """
     words: list[int] = []
     raw = bytearray()
-    for ln in objdump_output.splitlines():
+    lines = objdump_output.splitlines()
+    x86_listing = not any(_OBJDUMP_ARM64_RX.match(ln) for ln in lines)
+    for ln in lines:
         m_arm = _OBJDUMP_ARM64_RX.match(ln)
         if m_arm:
             word = int(m_arm.group(1), 16)
             words.append(word)
             raw.extend(word.to_bytes(4, "little"))
             continue
+        if x86_listing:
+            m_cont = _OBJDUMP_X86_CONT_RX.match(ln)
+            if m_cont:
+                raw.extend(int(h, 16) for h in m_cont.group(1).split())
+                continue
         m_x86 = _OBJDUMP_X86_RX.match(ln)
         if m_x86:
             raw.extend(int(h, 16) for h in m_x86.group(1).strip().split())
@@ -335,15 +351,31 @@ def analyze_binary_bytes(raw: bytes) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+_HOMEBREW_WASM_DIS: tuple[Path, ...] = (
+    Path("/opt/homebrew/opt/emscripten/libexec/binaryen/bin/wasm-dis"),
+    Path("/opt/homebrew/opt/emscripten/libexec/llvm/bin/wasm-dis"),
+    Path("/usr/local/opt/emscripten/libexec/binaryen/bin/wasm-dis"),
+)
+
+
+def _emsdk_wasm_dis_candidates() -> list[Path]:
+    """emsdk keeps binaryen in `<emsdk>/upstream/bin`, which emsdk_env does not put on PATH."""
+    roots: list[Path] = []
+    emsdk = os.environ.get("EMSDK")
+    if emsdk:
+        roots.append(Path(emsdk) / "upstream" / "bin")
+    emcc = shutil.which("emcc")
+    if emcc:
+        # <emsdk>/upstream/emscripten/emcc -> <emsdk>/upstream/bin
+        roots.append(Path(emcc).resolve().parent.parent / "bin")
+    return [root / name for root in roots for name in ("wasm-dis", "wasm-dis.exe")]
+
+
 def _find_wasm_dis() -> str | None:
     found = shutil.which("wasm-dis")
     if found:
         return found
-    for cand in (
-        Path("/opt/homebrew/opt/emscripten/libexec/binaryen/bin/wasm-dis"),
-        Path("/opt/homebrew/opt/emscripten/libexec/llvm/bin/wasm-dis"),
-        Path("/usr/local/opt/emscripten/libexec/binaryen/bin/wasm-dis"),
-    ):
+    for cand in (*_HOMEBREW_WASM_DIS, *_emsdk_wasm_dis_candidates()):
         if cand.is_file():
             return str(cand)
     return None
@@ -624,9 +656,15 @@ def analyze_library(
     }
 
 
+def _native_is_x86(native_text: Mapping[str, Any] | None) -> bool:
+    """True when `.text` bytes came from an x86 byte listing (bytes, but no ARM64 words)."""
+    return bool(native_text) and not native_text.get("words") and bool(native_text.get("bytes"))
+
+
 def format_report(report: Mapping[str, Any]) -> str:
     """Format a 3-space report dict as a concise human-readable terminal table."""
     lines = [f"=== PRISM 3-SPACE SPECTROSCOPY: {report['name']} ==="]
+    x86 = _native_is_x86((report.get("space3_binary") or {}).get("native_text"))
     s1 = report.get("space1_source") or {}
     full_tu = s1.get("full_tu")
     if full_tu:
@@ -646,7 +684,7 @@ def format_report(report: Mapping[str, Any]) -> str:
     asm = s2.get("asm")
     if asm:
         lines.append(
-            f"Space 2 (ARM/ASM)  : {asm['insns']:,} insns | br={asm['branches']} calls={asm['calls']} "
+            f"Space 2 ({'x86' if x86 else 'ARM'}/ASM)  : {asm['insns']:,} insns | br={asm['branches']} calls={asm['calls']} "
             f"rtti={asm['indirect_rtti']} | H={asm['token_entropy']:.3f} b | BND={asm['bnd_pct']:.1f}%"
         )
     wat = s2.get("wat")
@@ -660,8 +698,10 @@ def format_report(report: Mapping[str, Any]) -> str:
     nt = s3.get("native_text")
     if nt:
         ratio_s = f" | src/txt={nt['src_to_text_ratio']:.2f}x" if nt.get("src_to_text_ratio") else ""
+        head = "Space 3 (x86)      : .text=" if x86 else "Space 3 (Native)   : .text="
+        words_s = "" if x86 else f" ({nt['words']:,} words)"
         lines.append(
-            f"Space 3 (Native)   : .text={nt['bytes']:,} B ({nt['words']:,} words) | .o={nt['obj_bytes']:,} B | "
+            f"{head}{nt['bytes']:,} B{words_s} | .o={nt['obj_bytes']:,} B | "
             f"H_by={nt['byte_entropy']:.3f} b | P4={nt['period4_peak']:.2f}{ratio_s}"
         )
     wm = s3.get("wasm")
