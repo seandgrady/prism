@@ -270,14 +270,22 @@ def _py_mod_name(rel_posix: str) -> str:
     return ".".join(parts)
 
 
-def _extract_py_imports(txt: str, rel_posix: str) -> list[tuple[str, tuple[str, ...]]]:
+def _extract_py_imports(txt: str, rel_posix: str, pkg_prefix: str = "") -> list[tuple[str, tuple[str, ...]]]:
     """Return `(base_mod, (sub_candidates...))` tuples so `from pkg import submod` links
-    directly to `pkg/submod.py` without creating artificial star edges to `pkg/__init__.py`."""
+    directly to `pkg/submod.py` without creating artificial star edges to `pkg/__init__.py`.
+
+    `pkg_prefix` is the dotted package name of the scan root (see `_py_package_prefix`): relative
+    imports are resolved under it, then named root-relative again, so `from . import b` in a
+    root-level module of a package still names `b`."""
     try:
         tree = ast.parse(txt)
     except (SyntaxError, ValueError):
         return []
-    cur_parts = list(pathlib.PurePosixPath(rel_posix).with_suffix("").parts)
+    prefix_parts = pkg_prefix.split(".") if pkg_prefix else []
+    cur_parts = prefix_parts + list(pathlib.PurePosixPath(rel_posix).with_suffix("").parts)
+
+    def _rootrel(name: str) -> str:
+        return name[len(pkg_prefix) + 1 :] if prefix_parts and name.startswith(pkg_prefix + ".") else name
     out: list[tuple[str, tuple[str, ...]]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -289,6 +297,14 @@ def _extract_py_imports(txt: str, rel_posix: str) -> list[tuple[str, tuple[str, 
             if node.level > 0:
                 pkg = cur_parts[: -node.level] if node.level <= len(cur_parts) else []
                 base = ".".join(pkg + ([base] if base else []))
+                if base:
+                    subs = tuple(
+                        _rootrel(f"{base}.{alias.name}")
+                        for alias in node.names
+                        if alias.name and alias.name != "*"
+                    )
+                    out.append((_rootrel(base), subs))
+                continue
             if base:
                 subs = tuple(
                     f"{base}.{alias.name}"
@@ -297,6 +313,20 @@ def _extract_py_imports(txt: str, rel_posix: str) -> list[tuple[str, tuple[str, 
                 )
                 out.append((base, subs))
     return out
+
+
+def _py_package_prefix(root: pathlib.Path) -> str:
+    """Dotted import name of `root` when it is itself a Python package (`<repo>/acme/sub` with
+    `__init__.py` in both -> `acme.sub`), else ''. Lets a scan rooted inside a package resolve
+    the package's own absolute imports."""
+    names: list[str] = []
+    cur = root
+    while (cur / "__init__.py").is_file() and cur.name.isidentifier():
+        names.append(cur.name)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return ".".join(reversed(names))
 
 
 def _resolve_py_target(target: str, mod_to_idx: Mapping[str, int]) -> int | None:
@@ -385,6 +415,15 @@ def build_code_graph(
             for sym in _extract_swift_declared_types(stxt, fp.stem):
                 swift_sym_owners[sym].add(i)
 
+    # Scanning a package by its own folder: also index each module under its full dotted
+    # name so `from acme.foo import x` resolves. Root-relative names win any collision.
+    py_prefix = _py_package_prefix(root_p)
+    if py_prefix:
+        for i, fp in enumerate(src_fps):
+            if fp.suffix.lower() == ".py":
+                mod = _py_mod_name(nodes[i])
+                mod_to_idx.setdefault(f"{py_prefix}.{mod}" if mod else py_prefix, i)
+
     swift_sym_to_idx: dict[str, int] = {
         sym: next(iter(owners)) for sym, owners in swift_sym_owners.items() if len(owners) == 1
     }
@@ -400,7 +439,7 @@ def build_code_graph(
                 return hits
         suf = fp.suffix.lower()
         if suf == ".py":
-            for base, subs in _extract_py_imports(txt, rel):
+            for base, subs in _extract_py_imports(txt, rel, py_prefix):
                 if not subs:
                     j = _resolve_py_target(base, mod_to_idx)
                     if j is not None and j != self_idx:
