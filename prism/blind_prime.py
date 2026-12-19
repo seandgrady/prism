@@ -1075,19 +1075,18 @@ _PRIME_PATTERNS: Mapping[str, tuple[tuple[re.Pattern[str], float], ...]] = {
     ),
 }
 
-# Name tokens that often name plain data, mapped to the facet they would claim. In a PURE body
-# (no auth/net/store/destructive/orchestration sink) such a token claims nothing, unless another
-# token of the same name claims the same facet (`save_store` keeps its claim). Strong security
-# words (`jwt`, `password`, `login`, ...) never belong here. Extend with a case in
-# tests/test_phase_delta_homonyms_and_tests.py.
+# Name tokens that can name plain data, mapped to the facet they would claim. In a PURE body
+# (no auth/net/store/destructive/orchestration sink) such a token claims nothing, but only in
+# its data form: `signature` anywhere (a line of text, a dedupe key); `sign` only in the noun
+# phrase `sign_in` with more name around it (`sign_in_label`, not `sign_in` or `sign_payload`);
+# `sql` only as the last token of a longer name (`build_where_sql`, a text builder). The claim
+# stays when another token of the name claims the same facet (`save_sql`) or the name holds a
+# `HOMONYM_ACTION_VERBS` token (`check_signature`). Every other name keeps its claim. Extend
+# only with a case in tests/test_phase_delta_homonyms_and_tests.py.
 DATA_HOMONYMS: Mapping[str, str] = {
-    "signature": "AUTH_CRYPTO",  # a signature line of text, a dedupe key
-    "sign": "AUTH_CRYPTO",       # sign-in sheets, the sign of a number
-    "sql": "DB_STORE",           # builders that return SQL text, never run it
-    "store": "DB_STORE",         # a shop
-    "server": "IO_NET",          # a host:port label, a person who serves
-    "dispatch": "CONTROL_ORCH",  # dispatching work orders, vehicles
-    "schedule": "CONTROL_ORCH",  # a timetable
+    "signature": "AUTH_CRYPTO",
+    "sign": "AUTH_CRYPTO",
+    "sql": "DB_STORE",
 }
 
 # Name tokens that turn a homonym anywhere in the same name back into a claim: `check_signature`
@@ -1095,12 +1094,6 @@ DATA_HOMONYMS: Mapping[str, str] = {
 HOMONYM_ACTION_VERBS: frozenset[str] = frozenset(
     {"check", "verify", "validate", "run", "execute", "exec", "perform", "apply", "invoke"}
 )
-
-# Homonyms that, as the first token of a name, are its verb and keep their claim (`sign`,
-# `sign_payload`), unless the next token is one of the listed particles (`sign_in_line`).
-HOMONYM_LEADING_VERBS: Mapping[str, frozenset[str]] = {
-    "sign": frozenset({"in", "up", "out", "off", "on"}),
-}
 
 # Bands `audit_source_phase_delta` skips unless `include_tests=True`: a test's name is a sentence
 # about behaviour, not a claim about what its fixture-heavy body does.
@@ -1130,26 +1123,33 @@ def _normalize_vec(scores: Mapping[str, float]) -> dict[str, float]:
     return {k: round(scores.get(k, 0.0) / norm, 4) for k in FACET_KEYS}
 
 
+def _homonym_in_data_form(morphemes: Sequence[str], i: int) -> bool:
+    """True if `morphemes[i]` is a `DATA_HOMONYMS` token in its data form (see the table)."""
+    tok, n = morphemes[i], len(morphemes)
+    if tok == "signature":
+        return True
+    if tok == "sign":
+        return i + 1 < n and morphemes[i + 1] == "in" and n > 2
+    if tok == "sql":
+        return i == n - 1 and n > 1
+    return False
+
+
 def _homonyms_to_drop(morphemes: Sequence[str]) -> frozenset[str]:
     """`DATA_HOMONYMS` tokens in `morphemes` that name data, not an action.
 
-    None if the name holds a `HOMONYM_ACTION_VERBS` token; never a `HOMONYM_LEADING_VERBS` token
-    that leads the name (unless a particle follows it), nor one whose facet a non-homonym token
-    of the name also claims.
+    None if the name holds a `HOMONYM_ACTION_VERBS` token; never one outside its data form
+    (`_homonym_in_data_form`), nor one whose facet a non-homonym token of the name also claims.
     """
     if not morphemes or any(t in HOMONYM_ACTION_VERBS for t in morphemes):
         return frozenset()
-    lead = morphemes[0]
-    keep_lead = lead in HOMONYM_LEADING_VERBS and (
-        len(morphemes) < 2 or morphemes[1] not in HOMONYM_LEADING_VERBS[lead]
-    )
     other_facets = {
         _NAME_MORPHEME_FACETS[t][0] for t in morphemes if t in _NAME_MORPHEME_FACETS and t not in DATA_HOMONYMS
     }
     return frozenset(
         t
-        for t in morphemes
-        if t in DATA_HOMONYMS and DATA_HOMONYMS[t] not in other_facets and not (keep_lead and t == lead)
+        for i, t in enumerate(morphemes)
+        if t in DATA_HOMONYMS and DATA_HOMONYMS[t] not in other_facets and _homonym_in_data_form(morphemes, i)
     )
 
 
