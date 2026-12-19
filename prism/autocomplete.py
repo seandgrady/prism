@@ -467,13 +467,94 @@ def scan_open_decisions(
     return findings
 
 
+_SQLITE_CONN_BIND_RX_TMPL = r"\b{name}\s*(?::\s*(?:sqlite3\s*\.\s*)?Connection\b|=\s*sqlite3\s*\.\s*connect\s*\()"
+_WITH_BARE_NAME_RX = re.compile(r"^\s*with\s+([A-Za-z_][A-Za-z0-9_]*)\s*:", re.MULTILINE)
+
+
+def _py_def_of_event(lines: list[str], start_line: int, end_line: int) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, list[str]] | None:
+    """Parse just one event's lines (dedented) into its def node, with the dedented lines its offsets refer to.
+
+    Line numbers in the node are relative to the event: node.lineno == 1 means the event's first line.
+    Returns None when the slice does not parse as one def (the caller then keeps the plain text count).
+    """
+    seg = lines[start_line - 1 : end_line]
+    indents = [len(ln) - len(ln.lstrip()) for ln in seg if ln.strip()]
+    if not indents:
+        return None
+    cut = min(indents)
+    ded = [ln[cut:] for ln in seg]
+    try:
+        tree = ast.parse("\n".join(ded))
+    except (SyntaxError, ValueError):
+        return None
+    if len(tree.body) != 1 or not isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return None
+    return tree.body[0], ded
+
+
+def _py_block_text(lines: list[str], stmts: Sequence[ast.stmt]) -> str:
+    """Source text of a statement list, cut at the first and last statements' column offsets."""
+    first, last = stmts[0], stmts[-1]
+    end_line = last.end_lineno or last.lineno
+    seg = lines[first.lineno - 1 : end_line]
+    if not seg:
+        return ""
+    if len(seg) == 1:
+        return seg[0][first.col_offset : last.end_col_offset]
+    return "\n".join([seg[0][first.col_offset :], *seg[1:-1], seg[-1][: last.end_col_offset]])
+
+
+def _py_exclusive_branch_excess(lines: list[str], stmts: Sequence[ast.stmt]) -> int:
+    """Writes counted more than once because they sit in mutually exclusive if/elif/else or match branches.
+
+    A plain text count sums every branch; only one branch runs, so the right count takes the larger one.
+    """
+    excess = 0
+
+    def count(block: Sequence[ast.stmt]) -> int:
+        if not block:
+            return 0
+        return len(_DB_WRITE_CALL_RX.findall(_py_block_text(lines, block))) - _py_exclusive_branch_excess(lines, block)
+
+    for stmt in stmts:
+        if isinstance(stmt, ast.If):
+            excess += min(count(stmt.body), count(stmt.orelse))
+            excess += _py_exclusive_branch_excess(lines, stmt.body) + _py_exclusive_branch_excess(lines, stmt.orelse)
+        elif isinstance(stmt, ast.Match):
+            per_case = [count(case.body) for case in stmt.cases]
+            if per_case:
+                excess += sum(per_case) - max(per_case)
+            excess += sum(_py_exclusive_branch_excess(lines, case.body) for case in stmt.cases)
+        elif not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for field_name in ("body", "orelse", "finalbody"):
+                child = getattr(stmt, field_name, None)
+                if isinstance(child, list) and child and isinstance(child[0], ast.stmt):
+                    excess += _py_exclusive_branch_excess(lines, child)
+            for handler in getattr(stmt, "handlers", ()) or ():
+                excess += _py_exclusive_branch_excess(lines, handler.body)
+    return excess
+
+
+def _with_sqlite_connection_guard(text: str) -> bool:
+    """`with db:` where `db` is visibly a sqlite3 connection (annotated or bound to sqlite3.connect) is a transaction."""
+    for m in _WITH_BARE_NAME_RX.finditer(text):
+        name = re.escape(m.group(1))
+        if re.search(_SQLITE_CONN_BIND_RX_TMPL.format(name=name), text):
+            return True
+    return False
+
+
 def scan_non_atomic_writes(
     sources_by_path: Mapping[str, str],
     events_by_path: Mapping[str, Sequence[SkeletonEvent]],
     *,
     max_findings: int = 15,
 ) -> list[dict[str, Any]]:
-    """Stage-1 Semantic Scar Scanner: flag functions issuing >=2 DB/state writes without a transaction boundary."""
+    """Stage-1 Semantic Scar Scanner: flag functions issuing >=2 DB/state writes without a transaction boundary.
+
+    Only the function's own body is read: a transaction opened by its callers is not checked, and each finding
+    says so (`caller_transactions: "not_checked"`).
+    """
     findings: list[dict[str, Any]] = []
     for path, evs in sorted(events_by_path.items()):
         if infer_se_band(path) in ("TEST", "UNIT", "INTEGRATION"):
@@ -482,12 +563,24 @@ def scan_non_atomic_writes(
         if not src:
             continue
         lines = src.splitlines()
+        is_py = path.endswith((".py", ".pyi"))
         for ev in evs:
             if ev.kind not in ("func", "async_func", "method"):
                 continue
             # Exclude the declaration header line so `fn insert_offer(...) { INSERT INTO ... }` counts as 1 write, not 2!
             body = "\n".join(lines[ev.start_line : ev.end_line])
             writes = _DB_WRITE_CALL_RX.findall(body)
+            parsed = None
+            # Only a def that could be flagged needs the AST: 2+ write matches, or a decorated one with any match.
+            if is_py and (len(writes) >= 2 or (writes and lines[ev.start_line - 1].lstrip().startswith("@"))):
+                parsed = _py_def_of_event(lines, ev.start_line, ev.end_line)
+                if parsed is not None and parsed[0].lineno > 1:
+                    # A decorated def's event starts at the decorator: skip through the `def` line itself.
+                    body = "\n".join(lines[ev.start_line - 1 + parsed[0].lineno : ev.end_line])
+                    writes = _DB_WRITE_CALL_RX.findall(body)
+            n_writes = len(writes)
+            if parsed is not None and n_writes >= 2:
+                n_writes -= _py_exclusive_branch_excess(parsed[1], parsed[0].body)
             non_temp_unlinks = [m.group(0) for m in _FS_UNLINK_RX.finditer(body) if not _TEMP_UNLINK_RX.search(m.group(0))]
             has_db_commit = bool(_DB_COMMIT_RX.search(body))
             if non_temp_unlinks and (writes or has_db_commit):
@@ -499,7 +592,7 @@ def scan_non_atomic_writes(
                         "file": path,
                         "event_id": ev.event_id,
                         "lines": f"L{ev.start_line}-L{ev.end_line}",
-                        "write_calls": len(non_temp_unlinks) + max(len(writes), 1 if has_db_commit else 0),
+                        "write_calls": len(non_temp_unlinks) + max(n_writes, 1 if has_db_commit else 0),
                         "classification": "cross_store_unlink_db_commit",
                         "detail": (
                             f"{ev.event_id} combines filesystem unlink with DB write/commit "
@@ -507,7 +600,10 @@ def scan_non_atomic_writes(
                         ),
                     }
                 )
-            elif len(writes) >= 2 and not _TX_GUARD_RX.search(body):
+            elif n_writes >= 2 and not (
+                _TX_GUARD_RX.search(body)
+                or _with_sqlite_connection_guard("\n".join(lines[ev.start_line - 1 : ev.end_line]))
+            ):
                 findings.append(
                     {
                         "scar_type": "non_atomic_multi_write",
@@ -515,10 +611,11 @@ def scan_non_atomic_writes(
                         "file": path,
                         "event_id": ev.event_id,
                         "lines": f"L{ev.start_line}-L{ev.end_line}",
-                        "write_calls": len(writes),
+                        "write_calls": n_writes,
+                        "caller_transactions": "not_checked",
                         "detail": (
-                            f"{ev.event_id} performs {len(writes)} write operations without "
-                            "an explicit transaction/FOR UPDATE boundary"
+                            f"{ev.event_id} performs {n_writes} write operations without "
+                            "an explicit transaction/FOR UPDATE boundary (caller transactions not checked)"
                         ),
                     }
                 )
