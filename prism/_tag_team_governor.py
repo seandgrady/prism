@@ -183,6 +183,11 @@ class GovernorClock(Protocol):
     def sleep(self, seconds: float) -> None: ...
 
 
+# The governor's one real sleep goes through this alias, so a test can forbid it
+# without patching the global `time.sleep` that the stdlib (subprocess) relies on.
+_sleep = time.sleep
+
+
 class SystemGovernorClock:
     """Real-time `GovernorClock` for production use (tests inject a synthetic clock)."""
 
@@ -191,7 +196,7 @@ class SystemGovernorClock:
 
     def sleep(self, seconds: float) -> None:
         if seconds > 0:
-            time.sleep(seconds)
+            _sleep(seconds)
 
 
 @dataclass(frozen=True)

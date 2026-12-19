@@ -47,7 +47,26 @@ def _no_real_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
     def _boom(_s: float) -> None:
         raise AssertionError("real time.sleep called: governor must use the injected clock")
 
-    monkeypatch.setattr("prism.tag_team.time.sleep", _boom)
+    # Patch only the governor's own alias: `time.sleep` is global, and subprocess polls with it.
+    monkeypatch.setattr("prism._tag_team_governor._sleep", _boom)
+
+
+# ---------------------------------------------------------------- 0. the sleep guard itself
+def test_sleep_guard_leaves_stdlib_sleep_alone(tmp_path: Path) -> None:
+    # The child closes its pipes and lingers, so subprocess.run(timeout=...) must poll
+    # `Popen.wait` with the stdlib's own time.sleep; the guard must not trip on that.
+    import subprocess
+
+    script = "import os, time; os.close(1); os.close(2); time.sleep(0.3)"
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, timeout=10)
+    assert proc.returncode == 0
+
+
+def test_sleep_guard_still_catches_the_system_governor_clock() -> None:
+    from prism.tag_team import SystemGovernorClock
+
+    with pytest.raises(AssertionError, match="injected clock"):
+        SystemGovernorClock().sleep(0.5)
 
 
 # ---------------------------------------------------------------- 1. RateGovernor
