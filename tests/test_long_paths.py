@@ -15,12 +15,14 @@ from typing import Any, Callable
 
 import pytest
 
-from prism import autocomplete, cli, eidophone, hub, skeleton
+from prism import autocomplete, cli, eidophone, hub, skeleton, tag_team
 from prism._safe_io import _plain_form, on_disk, open_text, read_text_file, real_path, safe_collect_source_files, walk_folders
-from prism._tag_team_baton import _append_board, inspect_tag_team_status
+from prism._tag_team_baton import build_relay_baton, inspect_tag_team_status
 from prism._tag_team_plan import discover_target_paths
 from prism.audit_ledger import PrismAuditLedger, verify_audit_chain
 from prism.demand_cache import SummaryBlockCache
+from prism.fingerprints import ingest_path
+from prism.guard_tallies import GuardLedger
 from prism.lambdaphone import focus_repo
 from prism.mcp_server import PrismMCPServer
 from prism.replay import _remove_tree, build_prism_context_block
@@ -41,21 +43,22 @@ def _long(path: Path) -> str:
     return "\\\\?\\" + text
 
 
+NAME = "a_folder_with_a_rather_long_name"
+LONG_FOLDER = "/".join([NAME] * 8)
+
+
 @pytest.fixture
 def project(tmp_path: Path):
     """Two files. The path of deep.py is over 260 characters long, which git can check out."""
     (tmp_path / "app.py").write_text("def near(x):\n    return x\n", encoding="utf-8")
-    folder = _long(tmp_path.joinpath(*["a_folder_with_a_rather_long_name"] * 8))
+    folder = _long(tmp_path / LONG_FOLDER)
     os.makedirs(folder)
     with open(folder + "\\deep.py", "w", encoding="utf-8") as out:
         out.write("def far(x):\n    return x\n")
     try:
         yield tmp_path
     finally:
-        shutil.rmtree(_long(tmp_path / "a_folder_with_a_rather_long_name"), ignore_errors=True)
-
-
-LONG_FOLDER = "/".join(["a_folder_with_a_rather_long_name"] * 8)
+        shutil.rmtree(_long(tmp_path / NAME), ignore_errors=True)
 
 
 @pytest.fixture
@@ -88,6 +91,28 @@ def test_each_reader_finds_a_long_path_and_follows_no_link_there(linked: Path, r
     found = [Path(str(file)) for file in read(linked)]
     assert sorted(file.name for file in found) == ["app.py", "deep.py"]
     assert not any(str(file).startswith("\\\\?\\") for file in found)  # people and models are shown the ordinary form
+
+
+COMMANDS = "topo kinetics field phase-delta isomers fluor primes chem stoich psycho furnace ratchet anneal acousto".split()
+
+
+@pytest.mark.parametrize("command", [*COMMANDS, "fingerprint scan"])
+def test_a_command_reads_a_long_path_like_a_copy_with_a_short_one(
+    project: Path, command: str, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code = "import os\n\n\ndef pay(path, rate=1.5):\n    if not path:\n        return 0\n    with open(path) as hours:\n        return rate * sum(map(float, hours))\n"
+    call = {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "pytest -q"}}]}}
+    for folder in (project / "near" / NAME, Path(_long(project / LONG_FOLDER))):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "deep.py").write_text(code, encoding="utf-8")
+        (folder / "run.jsonl").write_text(json.dumps(call) + "\n", encoding="utf-8")
+    monkeypatch.chdir(project)
+    said = []
+    for folder in (LONG_FOLDER, f"near/{NAME}"):
+        for target in (folder, f"{folder}/run.jsonl" if command == "fingerprint scan" else f"{folder}/deep.py"):
+            assert cli.main([*command.split(), target]) == 0
+            said.append(capsys.readouterr().out.replace(folder, "near"))
+    assert said[:2] == said[2:]
 
 
 def test_nothing_outside_the_project_opens_through_a_link_in_a_long_folder(linked: Path) -> None:
@@ -140,20 +165,26 @@ def test_only_a_name_that_is_too_long_gets_the_other_form(monkeypatch: pytest.Mo
 @pytest.mark.parametrize("delete", [_remove_tree, _remove_owned_path])
 def test_a_working_copy_with_a_long_path_is_deleted_whole(project: Path, delete: Callable[[Path], None]) -> None:
     os.chmod(_long(project / LONG_FOLDER / "deep.py"), stat.S_IREAD)  # as git leaves what it stores
-    top = project / "a_folder_with_a_rather_long_name"
+    top = project / NAME
     delete(top)
     assert not top.exists()
 
 
 def test_a_project_deep_in_other_folders_keeps_its_records(project: Path) -> None:
     """Its own path can fit where the paths of what is written into it do not."""
-    root = project / "a_folder_with_a_rather_long_name"
-    records = root.parent.joinpath(*[root.name] * 5, "records".ljust(200 - len(str(project)) % 50, "_"))
-    assert len(str(records)) > 260
-    _append_board(records / "board.jsonl", {"event": "plan", "run_id": "r1"})
-    assert inspect_tag_team_status(records)["run_id"] == "r1"
+    records = project / LONG_FOLDER / "records"
+    os.mkdir(_long(records))
+    planned = ["--root", str(project), "--paths", f"{LONG_FOLDER}/deep.py", "--task", "pay"]
+    for args in (["mcp-config", *planned[:2], "--out", "mcp.json"], ["plan", *planned, "--out", "plan.json"], ["brief", *planned, "--out-dir", "briefs"]):
+        assert tag_team.main([*args[:-1], str(records / args[-1])]) == 0
+    assert json.loads(read_text_file(records / "plan.json"))["total_files"] == 1
+    plan = tag_team.plan_tag_team(root=project, targets=["app.py"], task="pay", workers=1)
+    run = tag_team.run_tag_team(plan, runner="cmd", cmd_template=f'"{sys.executable}" -c "print(5)"', execute=True, state_dir=records / "run")
+    assert inspect_tag_team_status(records / "run")["run_id"] == build_relay_baton(records / "run")["run_id"] == run["run_id"]
     PrismAuditLedger(records / "audit.jsonl").record_tool_call("prism_log", {}, {"output": "x"}, elapsed_ms=1)
-    assert verify_audit_chain(records / "audit.jsonl").ok
+    assert verify_audit_chain(records / "audit.jsonl").ok and len(ingest_path(records / "audit.jsonl")) == 1
+    GuardLedger().save_json(records / "guards.json")
+    assert GuardLedger.load_json(records / "guards.json").to_dict() == GuardLedger().to_dict()
     SummaryBlockCache(records / "cache" / "blocks.sqlite3")
     assert os.path.getsize(_long(records / "cache" / "blocks.sqlite3")) > 0
     hub.NodeBroker(project, state_dir=records / "hub")
@@ -200,16 +231,28 @@ def test_a_network_folder_in_the_long_form_is_the_one_on_the_server() -> None:
 
 def test_the_server_reads_a_file_with_a_long_path(project: Path) -> None:
     hello = {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}
-    calls = [
-        {"id": 1, "method": "initialize", "params": hello},
-        {"method": "notifications/initialized"},
-        {"id": 2, "method": "tools/call", "params": {"name": "prism_skeleton", "arguments": {"paths": ["."]}}},
-    ]
+    far = f"{LONG_FOLDER}/deep.py"
+    tools = {
+        "prism_skeleton": {"paths": ["."]},
+        "prism_hydrate": {"path": far, "event_ids": [f"{far}::far"]},
+        "prism_session": {"op": "start", "paths": [far], "task": "far"},
+    }
+    calls: list[dict[str, Any]] = [{"id": "hello", "method": "initialize", "params": hello}, {"method": "notifications/initialized"}]
+    calls += [{"id": name, "method": "tools/call", "params": {"name": name, "arguments": args}} for name, args in tools.items()]
     talk = "".join(json.dumps({"jsonrpc": "2.0", **call}) + "\n" for call in calls)
     out = _run(project, "prism.mcp_server", "--root", ".", stdin=talk)
     replies = {msg["id"]: msg for line in out.splitlines() if line.strip() and "id" in (msg := json.loads(line))}
-    assert "error" not in replies[2]
-    assert "far" in json.dumps(replies[2]["result"])
+    for name in tools:
+        assert "far" in json.dumps(replies[name]["result"]) and not replies[name]["result"].get("isError"), name
+
+
+def test_a_session_sees_whether_a_file_with_a_long_path_changed(project: Path) -> None:
+    server = PrismMCPServer(allowed_roots=[str(project)])
+    started = server.tool_prism_session({"op": "start", "paths": [f"{LONG_FOLDER}/deep.py"], "task": "far"})
+    status = {"op": "status", "session_id": started["session_id"]}
+    assert server.tool_prism_session(status)["stale"] is False
+    Path(_long(project / LONG_FOLDER / "deep.py")).write_text("def far(y):\n    return y\n", encoding="utf-8")
+    assert server.tool_prism_session(status)["stale"] is True
 
 
 def test_replay_keeps_a_file_whose_path_is_too_long_for_git(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -219,7 +262,7 @@ def test_replay_keeps_a_file_whose_path_is_too_long_for_git(project: Path, monke
     git = ["git", "-c", "core.longpaths=true", "-c", "user.name=t", "-c", "user.email=t@t.local"]
     for args in (["init", "-q"], ["add", "."], ["commit", "-qm", "base"]):
         subprocess.run([*git, *args], cwd=project, check=True)
-    rel_deep = "a_folder_with_a_rather_long_name/" * 8 + "deep.py"
+    rel_deep = f"{LONG_FOLDER}/deep.py"
     check_py = (
         "import os, sys; "
         "p = os.path.abspath(sys.argv[1]); "
