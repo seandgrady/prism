@@ -130,7 +130,7 @@ def _collect_xray_sources(
     left = _nothing_left_out() if left_out is None else left_out
     cands: list[Path] = []
     try:
-        st_root = os.stat(on_disk(root))
+        st_root = Path(on_disk(root)).stat()
     except OSError as exc:
         if _is_missing_path_error(exc):
             return {}
@@ -155,9 +155,9 @@ def _collect_xray_sources(
                 if fp.suffix.lower() not in _XRAY_EXTS and not fp.name.lower().endswith(".wp.txt"):
                     continue
                 try:
-                    if os.path.islink(on_disk(fp)):
+                    if Path(on_disk(fp)).is_symlink():
                         continue
-                    sz = os.stat(on_disk(fp)).st_size
+                    sz = Path(on_disk(fp)).stat().st_size
                 except OSError:
                     left["unreadable"].append(fp.relative_to(base).as_posix())
                     continue
@@ -1139,7 +1139,7 @@ def _chem_main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
     for raw_p in args.paths:
         try:
-            os.stat(on_disk(raw_p))
+            Path(on_disk(raw_p)).stat()
         except OSError as exc:
             if _is_missing_path_error(exc):
                 parser.error(f"path not found: {raw_p}")
@@ -1147,7 +1147,7 @@ def _chem_main(argv: Sequence[str] | None = None) -> int:
             return 1
     if args.binary:
         try:
-            bin_ok = stat.S_ISREG(os.stat(on_disk(args.binary)).st_mode)
+            bin_ok = stat.S_ISREG(Path(on_disk(args.binary)).stat().st_mode)
         except OSError as exc:
             if _is_missing_path_error(exc):
                 bin_ok = False
@@ -1174,7 +1174,7 @@ def _chem_main(argv: Sequence[str] | None = None) -> int:
 def _require_paths_accessible(paths: Sequence[str], parser: argparse.ArgumentParser) -> bool:
     for raw_p in paths:
         try:
-            os.stat(on_disk(raw_p))
+            Path(on_disk(raw_p)).stat()
         except OSError as exc:
             if _is_missing_path_error(exc):
                 parser.error(f"path not found: {raw_p}")

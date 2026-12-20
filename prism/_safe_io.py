@@ -726,7 +726,7 @@ def safe_collect_source_files(
         # Top-level explicit paths follow symlinks via stat() so `~/proj` or `link.py` works cleanly,
         # while still strictly rejecting FIFOs, sockets, and devices!
         try:
-            st_root = os.stat(on_disk(p))
+            st_root = Path(on_disk(p)).stat()
         except (OSError, ValueError):
             unreadable_paths.append(str(raw_p))
             continue
@@ -751,7 +751,7 @@ def safe_collect_source_files(
                     ):
                         continue
                     try:
-                        st_l = os.lstat(on_disk(fp))
+                        st_l = Path(on_disk(fp)).lstat()
                     except (OSError, ValueError):
                         unreadable_paths.append(str(fp))
                         continue

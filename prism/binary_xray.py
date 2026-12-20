@@ -15,7 +15,6 @@ from __future__ import annotations
 import collections
 import hashlib
 import math
-import os
 import re
 import shutil
 import struct
@@ -1471,7 +1470,7 @@ def _extract_macho_text_bytes(path: Path) -> bytes:
 def disassemble_native_functions(path: Path) -> tuple[str, dict[str, list[tuple[str, str]]]]:
     """Disassemble native Mach-O/ELF binary partitioned by function symbol name."""
     try:
-        st = os.stat(on_disk(path))
+        st = Path(on_disk(path)).stat()
         if st.st_size > MAX_NATIVE_BINARY_BYTES:
             return "unknown", {}
         with open(on_disk(path), "rb") as fh:

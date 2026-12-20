@@ -29,7 +29,6 @@ from dataclasses import dataclass, field
 from decimal import Decimal, localcontext
 from fractions import Fraction
 import math
-import os
 from pathlib import Path
 import re
 import stat
@@ -630,7 +629,7 @@ def analyze_paths_chemistry(
     if binary_path is not None:
         bp = Path(binary_path)
         try:
-            bst = os.stat(on_disk(bp))
+            bst = Path(on_disk(bp)).stat()
         except OSError as exc:
             if not _is_missing_path_error(exc):
                 raise
@@ -645,7 +644,7 @@ def analyze_paths_chemistry(
     for raw_p in paths:
         p = Path(raw_p)
         try:
-            st = os.stat(on_disk(p))
+            st = Path(on_disk(p)).stat()
         except OSError as exc:
             if not _is_missing_path_error(exc):
                 raise
@@ -655,7 +654,7 @@ def analyze_paths_chemistry(
                 if child.suffix.lower() not in (".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".py", ".pyw", ".rs", ".go"):
                     continue
                 try:
-                    cst = os.stat(on_disk(child))
+                    cst = Path(on_disk(child)).stat()
                 except OSError as exc:
                     if not _is_missing_path_error(exc):
                         raise

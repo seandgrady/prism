@@ -2066,7 +2066,7 @@ def _walk(path: Path, skipped: Callable[[str, OSError | str], object] = lambda n
         return
     too_large = f"over {MAX_SOURCE_BYTES // 1_000_000} MB"
     try:
-        st_path = os.stat(on_disk(path))
+        st_path = Path(on_disk(path)).stat()
         root_res = real_path(path)
         if stat.S_ISREG(st_path.st_mode):
             if not _is_blocked_path(root_res):
@@ -2087,7 +2087,7 @@ def _walk(path: Path, skipped: Callable[[str, OSError | str], object] = lambda n
         if _is_blocked_path(p):
             continue
         try:
-            st_p = os.stat(on_disk(p))
+            st_p = Path(on_disk(p)).stat()
         except FileNotFoundError:
             continue
         except OSError as exc:
@@ -2132,7 +2132,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     for root in args.paths:
         try:
-            os.stat(on_disk(root))
+            Path(on_disk(root)).stat()
         except OSError as exc:
             if _is_missing_path_error(exc):
                 parser.error(f"no such file or folder: {root}")

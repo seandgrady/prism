@@ -28,7 +28,6 @@ import ast
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 import math
-import os
 import pathlib
 import posixpath
 import re
@@ -263,7 +262,7 @@ def _iter_repo_files(
         if any(pt in _SKIP_DIRS or pt.startswith(".") for pt in rel_base.parts):
             continue
         try:
-            os.stat(on_disk(base))
+            pathlib.Path(on_disk(base)).stat()
         except OSError as exc:
             if _is_missing_path_error(exc):
                 continue
@@ -278,7 +277,7 @@ def _iter_repo_files(
             if any(pt in _SKIP_DIRS or pt.startswith(".") for pt in rel.parts[:-1]):
                 continue
             try:
-                st = os.lstat(on_disk(fp))
+                st = pathlib.Path(on_disk(fp)).lstat()
                 if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                     continue
                 res = real_path(fp)

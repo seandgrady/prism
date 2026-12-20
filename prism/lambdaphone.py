@@ -35,7 +35,6 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 import functools
 import math
-import os
 import pathlib
 import re
 import subprocess
@@ -976,7 +975,7 @@ def focus_repo(
         safe: list[str] = []
         for sub in subdirs:
             cand = root_p / sub
-            if os.path.islink(on_disk(cand)):
+            if pathlib.Path(on_disk(cand)).is_symlink():
                 raise ValueError(f"Subdirectory must not be a symlink: {sub!r}")
             resolved = real_path(cand)
             if not resolved.is_relative_to(root_p):
@@ -1018,7 +1017,7 @@ def focus_repo(
             break
         fp = root_p / rel
         try:
-            if os.path.islink(on_disk(fp)):
+            if pathlib.Path(on_disk(fp)).is_symlink():
                 left["over_the_limit"].discard(rel)
                 continue
             resolved = real_path(fp)
