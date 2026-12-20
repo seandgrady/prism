@@ -70,7 +70,7 @@ def on_disk(path: str | os.PathLike[str], *, below: bool = False) -> str:
     """
     text = os.fspath(path)
     limit = 0 if below else 248  # a folder may have 247 characters, and a file 259
-    if os.name != "nt" or text.startswith(("\\\\?\\", "\\\\.\\")) or (len(text) < limit and os.path.isabs(text)):
+    if os.name != "nt" or (len(text) < limit and os.path.isabs(text)):
         return text
     full = os.path.abspath(text)
     if len(full) < limit or full.startswith(("\\\\?\\", "\\\\.\\")):

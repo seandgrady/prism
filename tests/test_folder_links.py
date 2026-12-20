@@ -9,7 +9,7 @@ from typing import Any, Callable
 import pytest
 
 from prism import autocomplete, cli, eidophone, func_chem, llm_anatomy, py_to_cpp_tagger, skeleton
-from prism._safe_io import safe_collect_source_files
+from prism._safe_io import safe_collect_source_files, walk_folders
 from prism._tag_team_plan import discover_target_paths
 from prism.mcp_server import PrismMCPServer
 
@@ -233,6 +233,13 @@ def test_a_walk_asks_the_disk_only_about_files_it_can_read(project: Path, monkey
         monkeypatch.setattr(Path, question, lambda self, *args, _real=real, **kw: asked.append(self.name) or _real(self, *args, **kw))
     walk(project)
     assert "app.py" in asked and "photo.bin" not in asked
+
+
+def test_folders_come_in_the_order_of_os_walk(tmp_path: Path) -> None:
+    for folder in ("b/one", "b/two/deep", "a", "c/x"):
+        (tmp_path / folder).mkdir(parents=True)
+        (tmp_path / folder / "f.py").write_text("", encoding="utf-8")
+    assert list(walk_folders(tmp_path)) == list(os.walk(tmp_path))
 
 
 def test_files_below_honors_falsey_skip_callable(tmp_path: Path) -> None:

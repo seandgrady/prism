@@ -508,7 +508,8 @@ def _file_at(repo: Path, commit: str, path: str) -> bytes:
     rel = str(path).replace("\\", "/")
     while rel.startswith("./"):
         rel = rel[2:]
-    return subprocess.check_output(["git", "-C", str(repo), "show", f"{commit}:{git_prefix(repo)}{rel}"])
+    # Without the "--" git looks for a file called "HEAD:..." first, which Windows can refuse as too long
+    return subprocess.check_output(["git", "-C", str(repo), "show", f"{commit}:{git_prefix(repo)}{rel}", "--"])
 
 
 def _gold_files(repo: Path, gold_commit: str) -> set[str]:

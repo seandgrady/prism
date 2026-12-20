@@ -142,9 +142,16 @@ def test_each_length_around_the_limits_can_be_read(tmp_path: Path) -> None:
         assert list(walk_folders(folder)) == [(str(folder), [], ["a.py"])]
 
 
-@pytest.mark.parametrize("read", [read_text_file, open_text])
+def _list(folder: Path) -> None:
+    def stop(exc: OSError) -> None:
+        raise exc
+
+    next(walk_folders(folder, stop))
+
+
+@pytest.mark.parametrize("read", [read_text_file, open_text, _list])
 def test_an_error_names_the_file_as_the_caller_did(project: Path, read: Callable[[Path], Any]) -> None:
-    for name in ("missing.py", ""):
+    for name in ("missing.py", "deep.py" if read is _list else ""):
         with pytest.raises(OSError) as caught:
             read(project / LONG_FOLDER / name)
         assert caught.value.filename == str(project / LONG_FOLDER / name)
@@ -270,7 +277,8 @@ def test_replay_keeps_a_file_whose_path_is_too_long_for_git(project: Path, monke
         "assert 'def far' in open(p, encoding='utf-8').read()"
     )
     tracked = f'git ls-files --error-unmatch "{rel_deep}" && "{sys.executable}" -c "{check_py}" "{rel_deep}"'
-    spec = {"repo": ".", "base_commit": "HEAD", "arms": [{"name": "a", "prompt": "p"}], "verify_cmd": tracked}
+    held_out = {"gold_commit": "HEAD", "gold_test_files": [rel_deep]}
+    spec = {"repo": ".", "base_commit": "HEAD", "arms": [{"name": "a", "prompt": "p"}], "verify_cmd": tracked, **held_out}
     (project / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
 
     _run(project, "prism.replay", "--spec", "spec.json", "--dry-run", "--out-json", "out.json")
