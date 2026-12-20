@@ -61,15 +61,22 @@ def project(tmp_path: Path):
         shutil.rmtree(_long(tmp_path / NAME), ignore_errors=True)
 
 
-@pytest.fixture
-def linked(project: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+@pytest.fixture(params=["junction", "symlink"])
+def linked(request: pytest.FixtureRequest, project: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
     """The project with two links in its long folder: ``back`` to its own top, and ``out`` to a folder elsewhere."""
     import _winapi
 
     outside = tmp_path_factory.mktemp("outside")
     (outside / "secret.py").write_text("def secret(x):\n    return x\n", encoding="utf-8")
-    for link, target in (("back", project), ("out", outside)):
-        _winapi.CreateJunction(str(target), _long(project / LONG_FOLDER / link))
+    for name, target in (("back", project), ("out", outside)):
+        link = _long(project / LONG_FOLDER / name)
+        if request.param == "junction":
+            _winapi.CreateJunction(str(target), link)
+            continue
+        try:
+            os.symlink(target, link, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"Windows lets this user make no symbolic links: {exc}")
     return project
 
 
