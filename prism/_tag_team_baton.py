@@ -8,6 +8,7 @@ import subprocess
 import threading
 from typing import Any, Mapping, Sequence
 
+from prism._safe_io import on_disk
 from prism._tag_team_plan import _norm_rel_path
 from prism._tag_team_runners import _extract_worker_telemetry
 from prism.audit_ledger import summarize_audit_log
@@ -27,7 +28,7 @@ __all__ = [
 def _is_inside_git_repo(path: str | Path) -> bool:
     cur = Path(path).resolve()
     for p in (cur, *cur.parents):
-        if (p / ".git").exists():
+        if Path(on_disk(p / ".git")).exists():
             return True
     return False
 
@@ -38,6 +39,7 @@ _GIT_WORKTREE_LOCK = threading.Lock()
 
 def _append_board(board_path: Path, event: Mapping[str, Any]) -> None:
     line = json.dumps(dict(event), separators=(",", ":"), ensure_ascii=False) + "\n"
+    board_path = Path(on_disk(board_path))
     with _BOARD_LOCK:
         board_path.parent.mkdir(parents=True, exist_ok=True)
         with open(board_path, "a", encoding="utf-8") as fh:
@@ -113,10 +115,10 @@ def build_relay_baton(state_dir: str | Path) -> dict[str, Any]:
     """
     sdir = Path(state_dir)
     board_path = sdir / "board.jsonl"
-    if not board_path.is_file():
+    if not Path(on_disk(board_path)).is_file():
         raise FileNotFoundError(f"Tag-Team board not found: {board_path}")
 
-    all_events = [json.loads(ln) for ln in board_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    all_events = [json.loads(ln) for ln in Path(on_disk(board_path)).read_text(encoding="utf-8").splitlines() if ln.strip()]
     events = _slice_latest_run_events(all_events)
     plan_ev = next((e for e in events if e.get("event") == "plan"), {})
     raw_done_evs = [e for e in events if e.get("event") == "worker_done"]
@@ -276,8 +278,8 @@ def build_relay_baton(state_dir: str | Path) -> dict[str, Any]:
         "baton_tokens": estimate_tokens(baton_md),
         "baton_md": baton_md,
     }
-    (sdir / "baton.md").write_text(baton_md, encoding="utf-8")
-    (sdir / "baton.json").write_text(json.dumps(baton_obj, indent=2) + "\n", encoding="utf-8")
+    Path(on_disk(sdir / "baton.md")).write_text(baton_md, encoding="utf-8")
+    Path(on_disk(sdir / "baton.json")).write_text(json.dumps(baton_obj, indent=2) + "\n", encoding="utf-8")
     return baton_obj
 
 
@@ -285,9 +287,9 @@ def inspect_tag_team_status(state_dir: str | Path) -> dict[str, Any]:
     """Read-only live status inspector for a Tag-Team run's `board.jsonl`."""
     sdir = Path(state_dir)
     board_path = sdir / "board.jsonl"
-    if not board_path.is_file():
+    if not Path(on_disk(board_path)).is_file():
         raise FileNotFoundError(f"Tag-Team board not found: {board_path}")
-    all_events = [json.loads(ln) for ln in board_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    all_events = [json.loads(ln) for ln in Path(on_disk(board_path)).read_text(encoding="utf-8").splitlines() if ln.strip()]
     events = _slice_latest_run_events(all_events)
     plan_ev = next((e for e in events if e.get("event") == "plan"), {})
     started = {e["worker_id"]: e for e in events if e.get("event") == "worker_start"}

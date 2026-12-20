@@ -32,6 +32,8 @@ import json
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from prism._safe_io import on_disk
+
 __all__ = [
     "BAR_PCT",
     "MIN_GRADED",
@@ -268,7 +270,7 @@ class GuardLedger:
         }
 
     def save_json(self, path: str | Path) -> None:
-        Path(path).write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
+        Path(on_disk(path)).write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "GuardLedger":
@@ -290,7 +292,7 @@ class GuardLedger:
 
     @classmethod
     def load_json(cls, path: str | Path) -> "GuardLedger":
-        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+        return cls.from_dict(json.loads(Path(on_disk(path)).read_text(encoding="utf-8")))
 
 
 def readiness_summary(

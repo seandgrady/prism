@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal, localcontext
 from fractions import Fraction
 import math
+import os
 from pathlib import Path
 import re
 import stat
@@ -47,7 +48,7 @@ from prism.radiation import (
     strip_comments_and_strings,
 )
 from prism._numeric import tarjan_sccs as _tarjan_sccs
-from prism._safe_io import _is_missing_path_error, files_below, read_text_file
+from prism._safe_io import _is_missing_path_error, files_below, on_disk, read_text_file, real_path
 from prism.skeleton import _SKIP_DIRS, estimate_tokens, extract_skeleton
 from prism.skeleton_types import split_source_lines
 
@@ -629,7 +630,7 @@ def analyze_paths_chemistry(
     if binary_path is not None:
         bp = Path(binary_path)
         try:
-            bst = bp.stat()
+            bst = os.stat(on_disk(bp))
         except OSError as exc:
             if not _is_missing_path_error(exc):
                 raise
@@ -644,7 +645,7 @@ def analyze_paths_chemistry(
     for raw_p in paths:
         p = Path(raw_p)
         try:
-            st = p.stat()
+            st = os.stat(on_disk(p))
         except OSError as exc:
             if not _is_missing_path_error(exc):
                 raise
@@ -654,18 +655,18 @@ def analyze_paths_chemistry(
                 if child.suffix.lower() not in (".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".py", ".pyw", ".rs", ".go"):
                     continue
                 try:
-                    cst = child.stat()
+                    cst = os.stat(on_disk(child))
                 except OSError as exc:
                     if not _is_missing_path_error(exc):
                         raise
                     continue
                 if stat.S_ISREG(cst.st_mode):
-                    res = child.resolve()
+                    res = real_path(child)
                     if res not in seen_files:
                         seen_files.add(res)
                         molecules.extend(analyze_function_chemistry(read_text_file(child), str(child), binary_functions=bin_funcs))
         elif stat.S_ISREG(st.st_mode):
-            res = p.resolve()
+            res = real_path(p)
             if res not in seen_files:
                 seen_files.add(res)
                 molecules.extend(analyze_function_chemistry(read_text_file(p), str(p), binary_functions=bin_funcs))

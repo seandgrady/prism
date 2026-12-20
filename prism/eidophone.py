@@ -28,6 +28,7 @@ import ast
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 import math
+import os
 import pathlib
 import posixpath
 import re
@@ -37,7 +38,7 @@ import sys
 from typing import Any, Mapping, Sequence
 
 from prism._plain_names import has_signed_names, name_in_code, names_in, names_with_signs
-from prism._safe_io import GIT_PLAIN_NAMES, _is_missing_path_error, _notes_folders, files_below, read_text_file
+from prism._safe_io import GIT_PLAIN_NAMES, _is_missing_path_error, _notes_folders, files_below, on_disk, read_text_file, real_path
 
 __all__ = [
     "CodeGraph",
@@ -262,7 +263,7 @@ def _iter_repo_files(
         if any(pt in _SKIP_DIRS or pt.startswith(".") for pt in rel_base.parts):
             continue
         try:
-            base.stat()
+            os.stat(on_disk(base))
         except OSError as exc:
             if _is_missing_path_error(exc):
                 continue
@@ -277,10 +278,10 @@ def _iter_repo_files(
             if any(pt in _SKIP_DIRS or pt.startswith(".") for pt in rel.parts[:-1]):
                 continue
             try:
-                st = fp.lstat()
+                st = os.lstat(on_disk(fp))
                 if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                     continue
-                res = fp.resolve()
+                res = real_path(fp)
             except FileNotFoundError:
                 continue
             except OSError:
@@ -539,15 +540,15 @@ def build_code_graph(
     ``left_out`` gets names of what isn't in it: files past ``max_files`` under "over_the_limit",
     and folders that can't be listed under "unreadable".
     """
-    root_p = pathlib.Path(root).resolve()
+    root_p = real_path(root)
     all_fps = _iter_repo_files(root_p, include_subdirs, max_files=max_files, left_out=left_out)
     if test_subdirs:
         extra_tests = _iter_repo_files(root_p, test_subdirs, max_files=max_files, left_out=left_out)
-        seen_all = {p.resolve() for p in all_fps}
+        seen_all = {real_path(p) for p in all_fps}
         for fp in extra_tests:
-            if fp.resolve() not in seen_all:
+            if (res := real_path(fp)) not in seen_all:
                 all_fps.append(fp)
-                seen_all.add(fp.resolve())
+                seen_all.add(res)
         all_fps.sort(key=lambda p: p.relative_to(root_p).as_posix())
 
     src_fps: list[pathlib.Path] = []
@@ -1229,7 +1230,7 @@ def analyze_modal_mismatch(
 ) -> dict[str, Any]:
     """Dual-Laplacian Modal Mismatch: compare git co-change coupling (L_git) against static code
     imports (L_code) to detect invisible implicit contracts (co-edited files with 0 static edge)."""
-    root_p = pathlib.Path(root).resolve()
+    root_p = real_path(root)
     node_set = set(graph.nodes)
     node_idx = {fn: i for i, fn in enumerate(graph.nodes)}
 

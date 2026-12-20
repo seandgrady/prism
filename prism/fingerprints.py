@@ -44,7 +44,7 @@ from prism.driver_lang import (
     parse_maneuver,
 )
 from prism._numeric import shannon_entropy_counts as _shannon_bits
-from prism._safe_io import open_text, read_text_file
+from prism._safe_io import on_disk, open_text, read_text_file, real_path
 from prism.eidophone import solve_laplacian_modes
 
 __all__ = [
@@ -118,14 +118,14 @@ def classify_trip_road(trip: DriverTrip) -> str:
 
 def _assert_safe_ingest_path(path: str | Path) -> Path:
     """Enforce data boundary: refuse reading `~/.claude/projects` transcripts."""
-    p = Path(os.path.expanduser(str(path))).resolve()
+    p = real_path(os.path.expanduser(str(path)))
     parts_low = [pt.lower() for pt in p.parts]
     for i in range(len(parts_low) - 1):
         if parts_low[i] == ".claude" and parts_low[i + 1] == "projects":
             raise PermissionError(
                 "Refusing to read ~/.claude/projects transcripts (outside Prism audit boundary)."
             )
-    return p
+    return Path(on_disk(p, below=True))
 
 
 def _median(vals: Sequence[float | int]) -> float | None:

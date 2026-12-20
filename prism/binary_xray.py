@@ -15,6 +15,7 @@ from __future__ import annotations
 import collections
 import hashlib
 import math
+import os
 import re
 import shutil
 import struct
@@ -25,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from prism._numeric import shannon_entropy_counts
+from prism._safe_io import on_disk
 
 __all__ = [
     "PLATONIC_SOLID_SPECTRA",
@@ -1469,10 +1471,10 @@ def _extract_macho_text_bytes(path: Path) -> bytes:
 def disassemble_native_functions(path: Path) -> tuple[str, dict[str, list[tuple[str, str]]]]:
     """Disassemble native Mach-O/ELF binary partitioned by function symbol name."""
     try:
-        st = path.stat()
+        st = os.stat(on_disk(path))
         if st.st_size > MAX_NATIVE_BINARY_BYTES:
             return "unknown", {}
-        with path.open("rb") as fh:
+        with open(on_disk(path), "rb") as fh:
             head = fh.read(4)
     except OSError:
         return "unknown", {}
@@ -1632,7 +1634,7 @@ def analyze_binary(path: Path, *, k: int = 6, top_n: int = 5) -> dict[str, Any]:
     if isinstance(top_n, bool) or not isinstance(top_n, int) or top_n < 1 or top_n > 20:
         raise ValueError("'top_n' must be an integer between 1 and 20.")
 
-    data = path.read_bytes()
+    data = Path(on_disk(path)).read_bytes()
     head = data[:4]
     if head == _WASM_MAGIC or path.suffix.lower() == ".wasm":
         res = analyze_wasm_bytes(data, k=k, top_n=top_n)

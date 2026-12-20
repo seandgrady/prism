@@ -60,5 +60,8 @@ jobs:
       - name: Install Prism with its test and lab extras
         run: pip install -e ".[dev,lab]"
 
+      - name: Turn the setting for long paths off, as it is on an ordinary PC (GitHub has it on)
+        run: Set-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem LongPathsEnabled 0
+
       - name: Run full test suite (core + lab)
         run: pytest -v

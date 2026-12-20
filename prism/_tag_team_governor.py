@@ -10,6 +10,8 @@ import threading
 import time
 from typing import Any, Mapping, Protocol, Sequence
 
+from prism._safe_io import on_disk
+
 __all__ = [
     "CL_MEM_READ_ONLY",
     "CL_MEM_WRITE_ONLY",
@@ -161,7 +163,7 @@ def read_new_board_events(
     Returns ``(new_events, next_seq)`` reading only board lines after ``since_seq``
     so the coordinator never re-ingests old board entries.
     """
-    board_path = Path(state_dir) / "board.jsonl"
+    board_path = Path(on_disk(Path(state_dir) / "board.jsonl"))
     if not board_path.is_file():
         return [], since_seq
     lines = [ln for ln in board_path.read_text(encoding="utf-8").splitlines() if ln.strip()]

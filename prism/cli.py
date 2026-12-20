@@ -26,7 +26,7 @@ import sys
 import time
 from typing import Any, Mapping, Sequence
 
-from prism._safe_io import _first_names, _is_missing_path_error, _notes_folders, _require_path, _utf8_output, ends_quietly, git_problem, read_text_file, walk_folders
+from prism._safe_io import _first_names, _is_missing_path_error, _notes_folders, _require_path, _utf8_output, ends_quietly, git_problem, on_disk, read_text_file, real_path, walk_folders
 from prism.autocomplete import scan_non_atomic_writes, scan_policy_scars
 from prism.defects import SCANNED_SUFFIXES, assess_security_posture, scan_python_defects
 from prism.eidophone import _SUPPORTED_GRAPH_EXTS
@@ -130,7 +130,7 @@ def _collect_xray_sources(
     left = _nothing_left_out() if left_out is None else left_out
     cands: list[Path] = []
     try:
-        st_root = root.stat()
+        st_root = os.stat(on_disk(root))
     except OSError as exc:
         if _is_missing_path_error(exc):
             return {}
@@ -155,9 +155,9 @@ def _collect_xray_sources(
                 if fp.suffix.lower() not in _XRAY_EXTS and not fp.name.lower().endswith(".wp.txt"):
                     continue
                 try:
-                    if fp.is_symlink():
+                    if os.path.islink(on_disk(fp)):
                         continue
-                    sz = fp.stat().st_size
+                    sz = os.stat(on_disk(fp)).st_size
                 except OSError:
                     left["unreadable"].append(fp.relative_to(base).as_posix())
                     continue
@@ -218,7 +218,7 @@ def _detect_llm_repo(root: Path, sources: dict[str, str]) -> bool:
 def _find_yaml_tasks_dir(root: Path) -> Path | None:
     for rel in ("lm_eval/tasks", "tasks", "evals/tasks"):
         cand = root / rel
-        if cand.is_dir():
+        if Path(on_disk(cand)).is_dir():
             return cand
     return None
 
@@ -248,8 +248,8 @@ def _resolve_guard_ledger(
             "tallies_count": len(d["tallies"]),
             "events_recorded": d["events_recorded"],
         }
-    default_p = (root / ".prism_hub" / "guard_ledger.json") if root.is_dir() else None
-    if default_p is not None and default_p.is_file():
+    default_p = (root / ".prism_hub" / "guard_ledger.json") if Path(on_disk(root)).is_dir() else None
+    if default_p is not None and Path(on_disk(default_p)).is_file():
         try:
             loaded = GuardLedger.load_json(default_p)
             d = loaded.to_dict()
@@ -296,9 +296,10 @@ def run_repo_xray(
 ) -> dict[str, Any]:
     """Run a complete, zero-dep, zero-LLM X-Ray on any local directory or repository."""
     t0 = time.monotonic()
-    root = Path(target).resolve()
-    if not root.exists():
+    root = real_path(target)
+    if not Path(on_disk(root)).exists():
         raise FileNotFoundError(f"Path does not exist: {target}")
+    is_folder = Path(on_disk(root)).is_dir()
 
     active_ledger, ledger_meta = _resolve_guard_ledger(root, guard_ledger)
 
@@ -318,7 +319,7 @@ def run_repo_xray(
 
     # Dependency graph spectral audit (for directories)
     spectral: dict[str, Any] | None = None
-    if root.is_dir():
+    if is_folder:
         spectral = audit_triad_repo_spectral(
             root,
             slug=root.name,
@@ -334,7 +335,7 @@ def run_repo_xray(
     if llm_active:
         eval_scars = scan_eval_grader_scars(sources, max_findings=25, guard_ledger=active_ledger)
         dataset_scars = scan_dataset_pipeline_scars(sources, max_findings=25)
-        if root.is_dir():
+        if is_folder:
             tdir = _find_yaml_tasks_dir(root)
             if tdir is not None:
                 sat = audit_yaml_task_saturation(tdir)
@@ -597,7 +598,7 @@ def render_mcp_config(
         raise ValueError("Specify at least one workspace root")
     cmd, *args = _server_command()
     for folder in roots:
-        args.extend(["--root", str(Path(folder).resolve())])
+        args.extend(["--root", str(real_path(folder))])
     if audit_log:
         args.extend(["--audit-log", str(Path(audit_log).expanduser())])
     claude_cmd = _paste_line(["claude", "mcp", "add", "prism", "--", cmd, *args])
@@ -706,7 +707,7 @@ def _mcp_config_main(argv: Sequence[str]) -> int:
             continue
         seen_roots.add(root)
         try:
-            mode = os.stat(Path(root).resolve()).st_mode
+            mode = os.stat(on_disk(real_path(root))).st_mode
         except ValueError:
             print(f"note: there is no folder {root}, and the server does not start without it", file=sys.stderr)
             continue
@@ -937,7 +938,7 @@ def _fingerprint_main(argv: Sequence[str]) -> int:
             sample_trips=sample_trips,
         )
         if args.md_out:
-            Path(args.md_out).write_text(md, encoding="utf-8")
+            Path(on_disk(args.md_out)).write_text(md, encoding="utf-8")
         print(md)
     return 0
 
@@ -973,7 +974,7 @@ def _focus_main(argv: Sequence[str]) -> int:
 
     ch_s = ", ".join(res.active_channels) if res.active_channels else "none"
     print(
-        f"PRISM FOCUS (N-Lambdaphone) · {Path(args.repo).resolve().name} "
+        f"PRISM FOCUS (N-Lambdaphone) · {real_path(args.repo).name} "
         f"| {len(res.hits)}/{res.total_files} files | channels=[{ch_s}] | cochange_commits={res.cochange_commits_scanned}"
     )
     err = (res.cochange_error or "").strip()
@@ -1060,16 +1061,16 @@ def _narrative_main(argv: Sequence[str] | None = None) -> int:
         name_counts[p.name] = name_counts.get(p.name, 0) + 1
     for p in args.paths:
         try:
-            is_file = p.is_file()
+            is_file = Path(on_disk(p)).is_file()
         except OSError as exc:
-            print(f"error: unreadable input path(s): {exc.filename or p} ({type(exc).__name__})", file=sys.stderr)
+            print(f"error: unreadable input path(s): {p} ({type(exc).__name__})", file=sys.stderr)
             return 1
         if not is_file:
             parser.error(f"not a readable file: {p}")
         try:
             text = read_text_file(p)
         except OSError as exc:
-            print(f"error: unreadable input path(s): {exc.filename or p} ({type(exc).__name__})", file=sys.stderr)
+            print(f"error: unreadable input path(s): {p} ({type(exc).__name__})", file=sys.stderr)
             return 1
         src_key = str(p) if name_counts.get(p.name, 0) > 1 else p.name
         sources_map[src_key] = text
@@ -1138,20 +1139,20 @@ def _chem_main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
     for raw_p in args.paths:
         try:
-            Path(raw_p).stat()
+            os.stat(on_disk(raw_p))
         except OSError as exc:
             if _is_missing_path_error(exc):
                 parser.error(f"path not found: {raw_p}")
-            print(f"error: unreadable input path(s): {exc.filename or raw_p} ({type(exc).__name__})", file=sys.stderr)
+            print(f"error: unreadable input path(s): {raw_p} ({type(exc).__name__})", file=sys.stderr)
             return 1
     if args.binary:
         try:
-            bin_ok = stat.S_ISREG(Path(args.binary).stat().st_mode)
+            bin_ok = stat.S_ISREG(os.stat(on_disk(args.binary)).st_mode)
         except OSError as exc:
             if _is_missing_path_error(exc):
                 bin_ok = False
             else:
-                print(f"error: unreadable input path(s): {exc.filename or args.binary} ({type(exc).__name__})", file=sys.stderr)
+                print(f"error: unreadable input path(s): {args.binary} ({type(exc).__name__})", file=sys.stderr)
                 return 1
         if not bin_ok:
             parser.error(f"not a readable binary file: {args.binary}")
@@ -1173,11 +1174,11 @@ def _chem_main(argv: Sequence[str] | None = None) -> int:
 def _require_paths_accessible(paths: Sequence[str], parser: argparse.ArgumentParser) -> bool:
     for raw_p in paths:
         try:
-            Path(raw_p).stat()
+            os.stat(on_disk(raw_p))
         except OSError as exc:
             if _is_missing_path_error(exc):
                 parser.error(f"path not found: {raw_p}")
-            print(f"error: unreadable input path(s): {exc.filename or raw_p} ({type(exc).__name__})", file=sys.stderr)
+            print(f"error: unreadable input path(s): {raw_p} ({type(exc).__name__})", file=sys.stderr)
             return False
     return True
 
@@ -1298,7 +1299,7 @@ def _kinetics_main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args(list(argv) if argv is not None else None)
     for raw_p in args.paths:
-        if not Path(raw_p).exists():
+        if not Path(on_disk(raw_p)).exists():
             parser.error(f"path not found: {raw_p}")
     if not math.isfinite(args.gain) or args.gain <= 0:
         parser.error("--gain must be finite and > 0")
@@ -1329,7 +1330,7 @@ def _stoich_main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args(list(argv) if argv is not None else None)
     for raw_p in args.paths:
-        if not Path(raw_p).exists():
+        if not Path(on_disk(raw_p)).exists():
             parser.error(f"path not found: {raw_p}")
     rep = analyze_paths_stoich(args.paths)
     if rep.get("unreadable_paths"):
@@ -1359,7 +1360,7 @@ def _psycho_main(argv: Sequence[str] | None = None) -> int:
     if args.budget < 1:
         parser.error("--budget must be >= 1")
     for raw_p in args.paths:
-        if not Path(raw_p).exists():
+        if not Path(on_disk(raw_p)).exists():
             parser.error(f"path not found: {raw_p}")
     rep = analyze_paths_psycho(args.paths, budget_tokens=args.budget)
     if rep.get("unreadable_paths"):
@@ -1386,7 +1387,7 @@ def _field_main(argv: Sequence[str] | None = None) -> int:
     if args.top_k < 1:
         parser.error("--top-k must be >= 1")
     for raw_p in args.paths:
-        if not Path(raw_p).exists():
+        if not Path(on_disk(raw_p)).exists():
             parser.error(f"path not found: {raw_p}")
     rep = analyze_paths_resonance(args.paths, top_k=args.top_k)
     if rep.get("unreadable_paths"):
@@ -1423,7 +1424,7 @@ def _fluor_main(argv: Sequence[str] | None = None) -> int:
     if args.top_k < 1:
         parser.error("--top-k must be >= 1")
     for raw_p in args.paths:
-        if not Path(raw_p).exists():
+        if not Path(on_disk(raw_p)).exists():
             parser.error(f"path not found: {raw_p}")
     try:
         rep = analyze_paths_fluor(args.paths, laser=args.laser, forster_radius=args.r0, top_k=args.top_k)
@@ -1531,7 +1532,7 @@ def _furnace_main(argv: Sequence[str] | None = None, default_mode: str = "ratche
         if run_lobe:
             paths = list(args.paths) or ["."]
             for raw_p in paths:
-                if not Path(raw_p).exists():
+                if not Path(on_disk(raw_p)).exists():
                     parser.error(f"path not found: {raw_p}")
             rep_l = fz.analyze_paths_lobe(
                 paths,
@@ -1557,7 +1558,7 @@ def _furnace_main(argv: Sequence[str] | None = None, default_mode: str = "ratche
         if args.paths or (mode == "acousto" and args.program is None and args.program_file is None and not args.bench and args.items is None):
             paths = list(args.paths) or ["."]
             for raw_p in paths:
-                if not Path(raw_p).exists():
+                if not Path(on_disk(raw_p)).exists():
                     parser.error(f"path not found: {raw_p}")
             rep_a = fz.analyze_paths_focus(paths, freq_mode=args.freq_mode, task=args.task)
             if rep_a.get("unreadable_paths"):
@@ -1673,7 +1674,7 @@ def _primes_main(argv: Sequence[str] | None = None) -> int:
         else:
             paths = list(args.paths) or ["."]
             for raw_p in paths:
-                if not Path(raw_p).exists():
+                if not Path(on_disk(raw_p)).exists():
                     parser.error(f"path not found: {raw_p}")
             table = pr.analyze_paths_primes(
                 paths,

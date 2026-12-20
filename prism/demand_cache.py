@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
+from ._safe_io import on_disk
 from .dsp_fx import measure_event_slew
 from .skeleton import (
     SkeletonEvent,
@@ -641,7 +642,7 @@ class SummaryBlockCache:
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        Path(on_disk(self.db_path)).parent.mkdir(parents=True, exist_ok=True)
         self._hits = 0
         self._misses = 0
         self._init_db()
@@ -649,7 +650,7 @@ class SummaryBlockCache:
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         """Commit, then close: a connection's own ``with`` only commits, and Windows cannot delete an open file."""
-        with closing(sqlite3.connect(str(self.db_path), timeout=5.0)) as conn, conn:
+        with closing(sqlite3.connect(on_disk(self.db_path), timeout=5.0)) as conn, conn:
             try:
                 conn.execute("PRAGMA journal_mode=WAL;")
             except sqlite3.OperationalError as exc:

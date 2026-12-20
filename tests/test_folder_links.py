@@ -228,9 +228,9 @@ def test_a_walk_asks_the_disk_only_about_files_it_can_read(project: Path, monkey
     """A data folder can hold 200,000 files, and Windows needs a moment to answer for each of them."""
     (project / "photo.bin").write_bytes(b"\0")
     asked: list[str] = []
-    for question in ("is_file", "is_symlink", "stat", "resolve"):
-        real = getattr(Path, question)
-        monkeypatch.setattr(Path, question, lambda self, *args, _real=real, **kw: asked.append(self.name) or _real(self, *args, **kw))
+    for place, question in ((Path, "is_file"), (Path, "is_symlink"), (Path, "stat"), (Path, "resolve"), (os, "stat"), (os, "lstat")):
+        real = getattr(place, question)
+        monkeypatch.setattr(place, question, lambda path, *args, _real=real, **kw: asked.append(Path(str(path)).name) or _real(path, *args, **kw))
     walk(project)
     assert "app.py" in asked and "photo.bin" not in asked
 

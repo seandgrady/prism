@@ -43,7 +43,7 @@ from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
 
-from prism._safe_io import files_below
+from prism._safe_io import files_below, on_disk
 from prism.autocomplete import scan_open_triads
 from prism.bands import (
     DEFAULT_MULTIBAND_RACK,
@@ -1786,7 +1786,7 @@ def audit_yaml_task_saturation(tasks_root: str | Path) -> dict[str, Any]:
     `SATURATED_BENCHMARKS` vs. `_FRONTIER_RESISTANT_BENCHMARKS` and counts top task families.
     """
     root_p = Path(tasks_root).resolve()
-    if not root_p.exists():
+    if not Path(on_disk(root_p)).exists():
         return {
             "tasks_root": str(root_p),
             "total_yaml_tasks": 0,
@@ -1808,7 +1808,7 @@ def audit_yaml_task_saturation(tasks_root: str | Path) -> dict[str, Any]:
     families: Counter[str] = Counter()
 
     for fp in files_below(root_p):
-        if fp.suffix.lower() not in _YAML_SUFFIXES or not fp.is_file():
+        if fp.suffix.lower() not in _YAML_SUFFIXES or not Path(on_disk(fp)).is_file():
             continue
         rel = fp.relative_to(root_p).as_posix()
         total += 1

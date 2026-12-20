@@ -25,6 +25,7 @@ import functools
 import glob
 import io
 import locale
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -60,23 +61,26 @@ def _utf8_stdio(stream: TextIO, errors: str) -> TextIO:
     return stream
 
 
-def _allow_long_paths() -> None:
-    """Let this process open paths over 260 characters on Windows, also where the system setting for it is off.
+def on_disk(path: str | os.PathLike[str], *, below: bool = False) -> str:
+    r"""``path`` as Windows opens it whatever its length: ``\\?\C:\shop\...`` if it is too long for the ordinary form.
 
-    Go programs set the same flag at their start. It says that the program copes with such paths, as Python does.
+    Microsoft documents that form for up to 32,767 characters. It works on every Windows, whatever its setting for long paths.
+    A shorter name stays as it is, and on other systems every name does. ``below`` is for copying or deleting a whole folder:
+    what lies in it can be too long where the folder itself is not. This is for the file system, people are shown ``path``.
     """
-    if os.name != "nt" or sys.getwindowsversion()[:3] < (10, 0, 15063):
-        return
-    try:
-        import ctypes
+    text = os.fspath(path)
+    limit = 0 if below else 248  # a folder may have 247 characters, and a file 259
+    if os.name != "nt" or text.startswith(("\\\\?\\", "\\\\.\\")) or (len(text) < limit and os.path.isabs(text)):
+        return text
+    full = os.path.abspath(text)
+    if len(full) < limit or full.startswith(("\\\\?\\", "\\\\.\\")):
+        return text
+    return f"\\\\?\\UNC{full[1:]}" if full.startswith("\\\\") else f"\\\\?\\{full}"
 
-        process_block = ctypes.WinDLL("ntdll").RtlGetCurrentPeb
-        process_block.restype = ctypes.c_void_p
-        peb = process_block()
-        if peb:
-            ctypes.c_ubyte.from_address(peb + 3).value |= 0x80  # IsLongPathAwareProcess
-    except (ImportError, AttributeError, OSError, TypeError, ValueError):
-        pass
+
+def real_path(path: str | os.PathLike[str]) -> Path:
+    """``path`` without its links, like ``Path.resolve``. That one finds no link in what is too long for Windows' ordinary form."""
+    return Path(_plain_form(os.path.realpath(on_disk(path))))
 
 
 def _plain_form(folder: str) -> str:
@@ -87,10 +91,7 @@ def _plain_form(folder: str) -> str:
         plain = folder[4:]
     else:
         return folder
-    try:
-        return plain if os.path.samefile(folder, plain) else folder
-    except OSError:
-        return folder  # too long, or a name that only the first form can spell
+    return plain if ntpath.abspath(plain) == plain else folder  # only the first form can spell ``C:\shop.``, which ends with a dot
 
 
 def _leave_the_long_form() -> None:
@@ -239,7 +240,6 @@ def _utf8_output() -> None:
     _expand_arguments()
     for stream in (sys.stdout, sys.stderr):
         _utf8_stdio(stream, "backslashreplace")
-    _allow_long_paths()
 
 
 _PIPE_ERRNOS = (errno.EPIPE, errno.EINVAL) if os.name == "nt" else (errno.EPIPE,)
@@ -442,7 +442,11 @@ def files_named_in(text: str) -> list[str]:
 
 def read_text_file(path: str | Path) -> str:
     """The text of a file in any character set, with every line ending as ``\\n``."""
-    text, _ = decoded(Path(path).read_bytes())
+    try:
+        text, _ = decoded(Path(on_disk(path)).read_bytes())
+    except OSError as exc:
+        exc.filename = os.fspath(path)  # the name people know
+        raise
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
@@ -462,8 +466,13 @@ def _trim_incomplete_utf8(sample: bytes) -> bytes:
 
 def open_text(path: str | Path) -> TextIO:
     """A large text file to read line by line, in UTF-8, legacy ANSI, or the UTF-16 that PowerShell 5.1 writes with ``>``."""
-    with open(path, "rb") as fh:
-        sample = fh.read(_READ_CHUNK_BYTES)
+    name, path = os.fspath(path), on_disk(path)
+    try:
+        with open(path, "rb") as fh:
+            sample = fh.read(_READ_CHUNK_BYTES)
+    except OSError as exc:
+        exc.filename = name  # the one people know
+        raise
     encoding = _encoding_of(sample[:4])
     if encoding == "utf-8" and sample:
         if len(sample) == _READ_CHUNK_BYTES:
@@ -522,7 +531,7 @@ def safe_read_regular_file(
     if not follow_symlink:
         flags |= getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(os.fspath(fp), flags)
+        fd = os.open(on_disk(fp), flags)
     except (OSError, ValueError) as exc:
         return None, None, f"{fp} ({type(exc).__name__})"
 
@@ -557,7 +566,7 @@ def safe_read_regular_file(
 def _is_junction(folder: str) -> bool:
     """Whether this is a junction: Windows' link to another folder, which anyone can make. Python calls it no symlink."""
     try:
-        return os.name == "nt" and os.lstat(folder).st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+        return os.name == "nt" and os.lstat(on_disk(folder)).st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
     except OSError:
         return False
 
@@ -572,18 +581,35 @@ _PACKAGE_DIRS = frozenset({"site-packages", "dist-packages"})
 def walk_folders(top: str | Path, onerror: Callable[[OSError], object] | None = None) -> Iterator[tuple[str, list[str], list[str]]]:
     """``os.walk`` that follows no link. That one leaves symlinks alone but follows junctions, also around a loop.
 
-    It also stays out of what .NET puts into a project: what it built, and the packages NuGet unpacked there.
+    It reads a folder whose name is too long for Windows' ordinary form, and gives it without the form for that.
+    It stays out of what .NET puts into a project: what it built, and the packages NuGet unpacked there.
     The same goes for Python's packages: a virtual environment, whatever its name, and any ``site-packages`` or ``dist-packages``.
     """
     top = os.fspath(top)
-    for here, folders, files in os.walk(top, onerror=onerror):
+    waiting = [top]
+    while waiting:
+        here = waiting.pop()
+        folders: list[str] = []
+        files: list[str] = []
+        try:
+            with os.scandir(on_disk(here)) as entries:
+                for entry in entries:
+                    try:
+                        is_folder = entry.is_dir()
+                    except OSError:
+                        is_folder = False
+                    (folders if is_folder else files).append(entry.name)
+        except OSError as exc:
+            if onerror is not None:
+                exc.filename = here
+                onerror(exc)
+            continue
         if here != top:
             marker = f"{os.path.basename(here)}.nupkg".casefold()
             if (
                 any(name.casefold() in ("pyvenv.cfg", marker) for name in files)
                 or any(name.casefold() == "conda-meta" for name in folders)
             ):
-                folders.clear()
                 continue
         built = {name for name in folders if name.lower() in ("bin", "obj")}
         if built and not any(name.lower().endswith(_DOTNET_PROJECTS) for name in files):
@@ -596,6 +622,8 @@ def walk_folders(top: str | Path, onerror: Callable[[OSError], object] | None = 
             and not _is_junction(os.path.join(here, name))
         ]
         yield here, folders, files
+        below = [os.path.join(here, name) for name in folders]
+        waiting.extend(folder for folder in reversed(below) if not os.path.islink(on_disk(folder)))
 
 
 def files_below(
@@ -623,7 +651,7 @@ def _notes_folders(note: Callable[[str], object], base: Path) -> Callable[[OSErr
             rel = p.relative_to(base)
         except ValueError:
             try:
-                rel = p.resolve().relative_to(base.resolve())
+                rel = real_path(p).relative_to(real_path(base))
             except (OSError, ValueError):
                 rel = p
         s = rel.as_posix()
@@ -647,7 +675,7 @@ def _is_missing_path_error(exc: OSError) -> bool:
 def _require_path(parser: argparse.ArgumentParser, path: str | Path, *, folder: bool = False) -> None:
     """End the command with one clear line if ``path`` is not there, or is a file where a folder is needed."""
     try:
-        mode = os.stat(path).st_mode
+        mode = os.stat(on_disk(path)).st_mode
     except ValueError:
         parser.error(f"no such {'folder' if folder else 'file or folder'}: {path}")
     except OSError as exc:
@@ -698,7 +726,7 @@ def safe_collect_source_files(
         # Top-level explicit paths follow symlinks via stat() so `~/proj` or `link.py` works cleanly,
         # while still strictly rejecting FIFOs, sockets, and devices!
         try:
-            st_root = p.stat()
+            st_root = os.stat(on_disk(p))
         except (OSError, ValueError):
             unreadable_paths.append(str(raw_p))
             continue
@@ -723,7 +751,7 @@ def safe_collect_source_files(
                     ):
                         continue
                     try:
-                        st_l = fp.lstat()
+                        st_l = os.lstat(on_disk(fp))
                     except (OSError, ValueError):
                         unreadable_paths.append(str(fp))
                         continue

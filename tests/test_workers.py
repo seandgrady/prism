@@ -728,7 +728,6 @@ def test_network_folder_edge_cases_and_plain_form_guards(monkeypatch: pytest.Mon
     from prism import _safe_io
 
     # _plain_form requires an ASCII drive letter and _leave_the_long_form tolerates OSError from getcwd()
-    monkeypatch.setattr(os.path, "samefile", lambda one, other: True)
     assert _safe_io._plain_form(r"\\?\1:\shop") == r"\\?\1:\shop"
     assert _safe_io._plain_form("\\\\?\\é:\\shop") == "\\\\?\\é:\\shop"
     assert _safe_io._plain_form(r"\\?\unc\server\share\shop") == r"\\server\share\shop"
@@ -738,13 +737,13 @@ def test_network_folder_edge_cases_and_plain_form_guards(monkeypatch: pytest.Mon
         _safe_io._leave_the_long_form()
 
     # Local extended-length \\?\C:\shop. must NOT be misclassified as an unmapped UNC network share
-    monkeypatch.setattr(os.path, "samefile", lambda one, other: False)
     monkeypatch.setattr(
         _workers,
         "_network_drives",
         lambda: [("Y:", r"\\server\share\\"), ("Z:", r"\\server\share\sub")],
     )
-    assert _workers._folder_to_work_in(r"\\?\C:\shop.", batch_file=True) == r"\\?\C:\shop."
+    dotted = r"\\?\C:\shop." if os.name == "nt" else r"C:\shop."  # only Windows knows that it drops the dot in the second form
+    assert _workers._folder_to_work_in(r"\\?\C:\shop.", batch_file=True) == dotted
     # Longest-prefix match + trailing backslash normalization + forward-slash UNC + long-form UNC fallback
     assert _workers._folder_to_work_in(r"\\server\share\sub\app", batch_file=True) == r"Z:\app"
     assert _workers._folder_to_work_in(r"\\server\share\other", batch_file=True) == r"Y:\other"

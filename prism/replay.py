@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from prism._safe_io import GIT_PLAIN_DIFF, GIT_PLAIN_NAMES, _is_junction, _utf8_output, ends_quietly, git_prefix, git_problem, read_text_file
+from prism._safe_io import GIT_PLAIN_DIFF, GIT_PLAIN_NAMES, _is_junction, _utf8_output, ends_quietly, git_prefix, git_problem, on_disk, read_text_file, real_path
 from prism._workers import Workers, find_program, resolve_argv, stop_worker
 from prism.driver_lang import (
     DriverManeuver,
@@ -271,12 +271,12 @@ def build_prism_context_block(
     sources: dict[str, str] = {}
     per_file_rendered: dict[str, str] = {}
     for rp in rel_paths:
-        fp = (worktree / rp).resolve()
+        fp = real_path(worktree / rp)
         try:
-            fp.relative_to(worktree.resolve())
+            fp.relative_to(real_path(worktree))
         except ValueError:
             continue
-        if not fp.is_file():
+        if not Path(on_disk(fp)).is_file():
             continue
         txt = read_text_file(fp)
         file_events = extract_file_skeleton(txt, rp)
@@ -462,7 +462,7 @@ def _evaluate_output_set(
     try:
         if spec.commit and spec.inject_files:
             for tfp in spec.inject_files:
-                out_p = wt_dir / tfp
+                out_p = Path(on_disk(wt_dir / tfp))
                 backups[out_p] = out_p.read_bytes() if out_p.exists() else None
                 content = _file_at(repo, spec.commit, tfp)
                 out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -527,6 +527,7 @@ def _gold_files(repo: Path, gold_commit: str) -> set[str]:
 
 def _remove_tree(root: Path) -> None:
     """Delete a folder, making read-only entries writable without ever following symlinks or junctions."""
+    root = Path(on_disk(root, below=True))
     root_abs = Path(os.path.abspath(root))
 
     def _make_writable(p: str) -> None:
@@ -582,36 +583,41 @@ def _materialize_hermetic_snapshot(
         )
         try:
             with tarfile.open(tar_path, "r") as tf:
+                folder = on_disk(dest, below=True)
+                members = tf.getmembers()
+                for member in members:
+                    member.name = member.name.replace("/", os.sep)  # Windows' form for long paths takes no slash
                 if hasattr(tarfile, "data_filter"):
-                    tf.extractall(dest, filter="data")
+                    tf.extractall(folder, members=members, filter="data")
                 else:
-                    dest_real = dest.resolve()
+                    dest_real = real_path(dest)
                     safe_members = []
-                    for member in tf.getmembers():
+                    for member in members:
                         if member.issym() or member.islnk():
                             raise RuntimeError(f"Refusing link member in git archive snapshot: {member.name!r}")
                         m_path = Path(member.name)
                         if m_path.is_absolute():
                             raise RuntimeError(f"Refusing absolute member in git archive snapshot: {member.name!r}")
-                        target_real = (dest_real / m_path).resolve()
+                        target_real = real_path(dest_real / m_path)
                         try:
                             target_real.relative_to(dest_real)
                         except ValueError as exc:
                             raise RuntimeError(f"Refusing escaping member in git archive snapshot: {member.name!r}") from exc
                         if member.isfile() or member.isdir():
                             safe_members.append(member)
-                    tf.extractall(dest, members=safe_members)
+                    tf.extractall(folder, members=safe_members)
         except (_filter_err, tarfile.TarError) as exc:
             raise RuntimeError(f"Failed to extract hermetic git archive snapshot for {base_commit}: {exc}") from exc
     finally:
         tar_path.unlink(missing_ok=True)
 
     for sp in strip_paths:
-        target = (dest / sp).resolve()
+        target = real_path(dest / sp)
         try:
-            target.relative_to(dest.resolve())
+            target.relative_to(real_path(dest))
         except ValueError:
             continue
+        target = Path(on_disk(target, below=True))
         if target.is_dir():
             shutil.rmtree(target, ignore_errors=True)
         elif target.exists():
@@ -1638,11 +1644,12 @@ def run_replay_arm(
             resolved_prism_paths: list[str] = []
             needs_focus = not arm.prism_paths
             for rp in arm.prism_paths:
-                cand_p = (wt_dir / rp).resolve()
+                cand_p = real_path(wt_dir / rp)
                 try:
-                    cand_p.relative_to(wt_dir.resolve())
+                    cand_p.relative_to(real_path(wt_dir))
                 except ValueError:
                     continue
+                cand_p = Path(on_disk(cand_p))
                 if cand_p.is_dir():
                     needs_focus = True
                 elif cand_p.is_file():
@@ -1731,7 +1738,7 @@ def run_replay_arm(
                 s2_backend = arm.stage2_backend or effective_backend
                 s2_model = arm.stage2_model or arm.model
                 s2_prism_paths = arm.prism_paths or tuple(
-                    fp for fp in wd.verdict().touched_files if (wt_dir / fp).is_file()
+                    fp for fp in wd.verdict().touched_files if Path(on_disk(wt_dir / fp)).is_file()
                 )[:6]
                 if arm.stage2_use_prism and not s2_prism_paths and arm.prism_use_lambdaphone:
                     s2_focus = focus_repo(wt_dir, arm.prompt, top_k=max(1, int(arm.prism_focus_top_k)))
@@ -1820,7 +1827,7 @@ def run_replay_arm(
         if gold_commit and gold_test_files:
             for tfp in gold_test_files:
                 content = _file_at(repo, gold_commit, tfp)
-                out_p = wt_dir / tfp
+                out_p = Path(on_disk(wt_dir / tfp))
                 out_p.parent.mkdir(parents=True, exist_ok=True)
                 out_p.write_bytes(content)
 
@@ -2129,7 +2136,7 @@ def main(argv: list[str] | None = None) -> int:
     print("\n=== COUNTERFACTUAL PROMPT-TOKEN COMPARISON ===")
     print(format_comparison_table(results))
     if args.out_json:
-        args.out_json.write_text(json.dumps([r.to_dict() for r in results], indent=2), encoding="utf-8")
+        Path(on_disk(args.out_json)).write_text(json.dumps([r.to_dict() for r in results], indent=2), encoding="utf-8")
     return 0
 
 

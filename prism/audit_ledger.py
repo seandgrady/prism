@@ -35,7 +35,7 @@ except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
     import msvcrt
 
-from prism._safe_io import open_text
+from prism._safe_io import on_disk, open_text
 from prism.driver_lang import (
     DriverManeuver,
     DriverTrip,
@@ -343,14 +343,15 @@ class PrismAuditLedger:
             return self._append_entry_locked(entry_body)
 
     def _append_entry_locked(self, entry_body: dict[str, Any]) -> dict[str, Any]:
-        if self.path.is_symlink():
+        file = Path(on_disk(self.path))
+        if file.is_symlink():
             self._write_errors += 1
             raise ValueError(f"Refusing to write audit ledger through symlink: {self.path}")
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        file.parent.mkdir(parents=True, exist_ok=True)
         flags = os.O_CREAT | os.O_RDWR
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
-        fd = os.open(str(self.path), flags, 0o600)
+        fd = os.open(file, flags, 0o600)
         locked = False
         try:
             if os.name != "nt":  # Windows has no owner-only mode, and before Python 3.13 no chmod for an open file
@@ -392,7 +393,7 @@ class PrismAuditLedger:
 def load_audit_entries(path: str | Path) -> list[dict[str, Any]]:
     """Read all non-empty JSON entries from a `prism.audit.v1` JSONL ledger."""
     p = Path(path)
-    if not p.is_file():
+    if not Path(on_disk(p)).is_file():
         return []
     entries: list[dict[str, Any]] = []
     with open_text(p) as fh:
@@ -407,7 +408,7 @@ def load_audit_entries(path: str | Path) -> list[dict[str, Any]]:
 def verify_audit_chain(path: str | Path) -> AuditChainVerification:
     """Verify hash-chain continuity, monotonic sequencing, and PDN validity of an audit ledger."""
     p = Path(path)
-    if not p.is_file():
+    if not Path(on_disk(p)).is_file():
         return AuditChainVerification(
             ok=False,
             path=str(p),
@@ -518,7 +519,7 @@ def summarize_audit_log(path: str | Path) -> dict[str, Any]:
     ver = verify_audit_chain(path)
     if ver.entry_count == 0:
         return {
-            "exists": Path(path).is_file(),
+            "exists": Path(on_disk(path)).is_file(),
             "chain_verified": False,
             "prism_mcp_calls": 0,
             "head_sha256": GENESIS_HASH,

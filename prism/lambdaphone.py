@@ -35,13 +35,14 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 import functools
 import math
+import os
 import pathlib
 import re
 import subprocess
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
 
-from prism._safe_io import text_of
+from prism._safe_io import on_disk, real_path, text_of
 from prism.eidophone import (
     _SUPPORTED_GRAPH_EXTS,
     CodeGraph,
@@ -967,7 +968,7 @@ def focus_repo(
         (`max_total_bytes`, default 32 MiB) bytes read.
       - Passes `git_rev` through strict `rev-parse --verify --end-of-options` validation.
     """
-    root_p = pathlib.Path(root).resolve()
+    root_p = real_path(root)
 
     def _safe_subdirs(subdirs: Sequence[str] | None) -> list[str] | None:
         if subdirs is None:
@@ -975,9 +976,9 @@ def focus_repo(
         safe: list[str] = []
         for sub in subdirs:
             cand = root_p / sub
-            if cand.is_symlink():
+            if os.path.islink(on_disk(cand)):
                 raise ValueError(f"Subdirectory must not be a symlink: {sub!r}")
-            resolved = cand.resolve()
+            resolved = real_path(cand)
             if not resolved.is_relative_to(root_p):
                 raise ValueError(f"Subdirectory escapes repository root: {sub!r}")
             safe.append(sub)
@@ -1017,15 +1018,15 @@ def focus_repo(
             break
         fp = root_p / rel
         try:
-            if fp.is_symlink():
+            if os.path.islink(on_disk(fp)):
                 left["over_the_limit"].discard(rel)
                 continue
-            resolved = fp.resolve()
+            resolved = real_path(fp)
             if not resolved.is_relative_to(root_p):
                 left["over_the_limit"].discard(rel)
                 continue
             budget = min(_MAX_REPO_FILE_BYTES, max_total_bytes - total_bytes)
-            with resolved.open("rb") as fh:
+            with open(on_disk(resolved), "rb") as fh:
                 raw = fh.read(budget)
             total_bytes += len(raw)
             text = text_of(raw)

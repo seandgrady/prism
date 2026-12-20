@@ -57,7 +57,7 @@ import time
 from typing import Any, Mapping, Protocol, Sequence
 
 
-from prism._safe_io import _is_junction, _utf8_output, ends_quietly
+from prism._safe_io import _is_junction, _utf8_output, ends_quietly, on_disk, real_path
 from prism._workers import Workers, resolve_argv, stop_worker
 from prism._tag_team_baton import (
     _BOARD_LOCK,
@@ -183,7 +183,7 @@ __all__ = [
 def _path_present(path: Path) -> bool:
     """True when *path* exists on disk — including dangling symlinks — or cannot be probed."""
     try:
-        os.lstat(path)
+        os.lstat(on_disk(path))
         return True
     except FileNotFoundError:
         return False
@@ -193,6 +193,7 @@ def _path_present(path: Path) -> bool:
 
 def _remove_owned_path(path: Path) -> None:
     """Delete a failed worktree path we created, without following symlinks or junctions."""
+    path = Path(on_disk(path, below=True))
     try:
         st = os.lstat(path)
     except OSError:
@@ -253,10 +254,10 @@ def _drop_stale_worktree_entry(root: str, tree: Path, git: Any, *, limit: float)
     common_dir = Path(raw_common)
     if not common_dir.is_absolute():
         common_dir = Path(root) / common_dir
-    wt_admin = common_dir / "worktrees"
+    wt_admin = Path(on_disk(common_dir / "worktrees", below=True))
     if not wt_admin.is_dir():
         return
-    target = os.path.normcase(os.path.realpath(tree))
+    target = os.path.normcase(real_path(tree))
     try:
         entries = list(wt_admin.iterdir())
     except OSError:
@@ -272,8 +273,8 @@ def _drop_stale_worktree_entry(root: str, tree: Path, git: Any, *, limit: float)
             continue
         pointed = Path(raw)
         if not pointed.is_absolute():
-            pointed = (entry / pointed).resolve()
-        if os.path.normcase(os.path.realpath(pointed.parent)) == target:
+            pointed = common_dir / "worktrees" / entry.name / pointed
+        if os.path.normcase(real_path(pointed.parent)) == target:
             _remove_owned_path(entry)
 
 
@@ -295,9 +296,9 @@ def _add_worktree(root: str, tree: Path, branch: str, *, folder: str = "", timeo
         made = git("worktree", "add", "-b", branch, str(tree), "HEAD", limit=timeout)
         if made.returncode == 0 and folder:
             target = tree / folder
-            if not target.is_dir():  # a worker would find nothing there
+            if not Path(on_disk(target)).is_dir():  # a worker would find nothing there
                 made = subprocess.CompletedProcess(made.args, 1, "", f"{folder} is not in the last commit")
-            elif not Path(os.path.realpath(target)).is_relative_to(Path(os.path.realpath(tree))):
+            elif not real_path(target).is_relative_to(real_path(tree)):
                 made = subprocess.CompletedProcess(made.args, 1, "", f"{folder} escapes the worktree")
         verified = made.returncode == 0
         return made
@@ -457,7 +458,7 @@ def run_tag_team(
         return dry_res
 
     base_state = Path(state_dir) if state_dir is not None else (Path(plan.root) / ".prism_tag_team" / plan.run_id)
-    base_state.mkdir(parents=True, exist_ok=True)
+    Path(on_disk(base_state)).mkdir(parents=True, exist_ok=True)
     board_path = base_state / "board.jsonl"
     _append_board(
         board_path,
@@ -495,7 +496,7 @@ def run_tag_team(
                 tx = WorktreeTransactionScope(wt_path, base_sha=base_sha, enabled=True)
                 res_dict["rolled_back"] = tx.rollback()
             prism_audit_summary: dict[str, Any] | None = None
-            if audit_log_path.is_file():
+            if Path(on_disk(audit_log_path)).is_file():
                 try:
                     prism_audit_summary = summarize_audit_log(audit_log_path)
                     res_dict["prism_audit"] = prism_audit_summary
@@ -541,7 +542,7 @@ def run_tag_team(
         if wt_root is not None:
             try:
                 with _GIT_WORKTREE_LOCK:
-                    wt_root.mkdir(parents=True, exist_ok=True)
+                    Path(on_disk(wt_root)).mkdir(parents=True, exist_ok=True)
                     cand_wt = wt_root / f"{plan.run_id}-{w.worker_id}"
                     branch = f"tag-team/{plan.run_id}/{w.worker_id}"
                     sha_p = subprocess.run(
@@ -605,10 +606,10 @@ def run_tag_team(
                 audit_session=worker_session_label,
             )
             mcp_cfg_path = base_state / f"{w.worker_id}.mcp.json"
-            mcp_cfg_path.write_text(json.dumps(mcp_cfg, indent=2) + "\n", encoding="utf-8")
+            Path(on_disk(mcp_cfg_path)).write_text(json.dumps(mcp_cfg, indent=2) + "\n", encoding="utf-8")
         elif w_runner == "codex":
             mcp_cfg_path = base_state / f"{w.worker_id}.codex.mcp.toml"
-            mcp_cfg_path.write_text(
+            Path(on_disk(mcp_cfg_path)).write_text(
                 build_prism_codex_mcp_toml(
                     [cwd],
                     audit_log=audit_log_path,
@@ -641,7 +642,7 @@ def run_tag_team(
             audit_log=audit_log_path if w_runner == "codex" else None,
         )
 
-        (base_state / f"{w.worker_id}.brief.md").write_text(w.brief_text, encoding="utf-8")
+        Path(on_disk(base_state / f"{w.worker_id}.brief.md")).write_text(w.brief_text, encoding="utf-8")
         _append_board(board_path, {"ts": time.time(), "event": "worker_start", "worker_id": w.worker_id, "runner": w_runner, "cwd": cwd})
 
         worker_env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8:replace"}
@@ -672,7 +673,7 @@ def run_tag_team(
                     raw_out_exc, raw_err_exc = exc.output, exc.stderr
                     part_out = raw_out_exc.decode("utf-8", errors="replace") if isinstance(raw_out_exc, bytes) else (raw_out_exc or "")
                     part_err = raw_err_exc.decode("utf-8", errors="replace") if isinstance(raw_err_exc, bytes) else (raw_err_exc or "")
-                (base_state / f"{w.worker_id}.raw.log").write_text(
+                Path(on_disk(base_state / f"{w.worker_id}.raw.log")).write_text(
                     (part_out or "") + ("\n--- STDERR ---\n" + part_err if part_err else ""),
                     encoding="utf-8",
                 )
@@ -713,7 +714,7 @@ def run_tag_team(
                 if (worker_tel and worker_tel.get("result_text"))
                 else ((stdout_txt or "") + ("\n--- STDERR ---\n" + stderr_txt if stderr_txt else ""))
             )
-            (base_state / f"{w.worker_id}.raw.log").write_text(
+            Path(on_disk(base_state / f"{w.worker_id}.raw.log")).write_text(
                 (stdout_txt or "") + ("\n--- STDERR ---\n" + stderr_txt if stderr_txt else ""),
                 encoding="utf-8",
             )
@@ -933,7 +934,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cfg = build_prism_mcp_config(args.root)
                 rendered = json.dumps(cfg, indent=2) + "\n"
             if args.out:
-                Path(args.out).write_text(rendered, encoding="utf-8")
+                Path(on_disk(args.out)).write_text(rendered, encoding="utf-8")
             else:
                 sys.stdout.write(rendered)
             return 0
@@ -964,7 +965,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.subcmd == "plan":
             payload = plan.to_dict(include_briefs=False)
             if args.out:
-                Path(args.out).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+                Path(on_disk(args.out)).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
             if args.json:
                 print(json.dumps(payload, indent=2))
             else:
@@ -977,7 +978,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sys.stderr.write(f"Unknown worker_id: {args.worker!r}\n")
                 return 2
             if args.out_dir:
-                out_d = Path(args.out_dir)
+                out_d = Path(on_disk(args.out_dir, below=True))
                 out_d.mkdir(parents=True, exist_ok=True)
                 for w in selected:
                     (out_d / f"{w.worker_id}.brief.md").write_text(w.brief_text, encoding="utf-8")

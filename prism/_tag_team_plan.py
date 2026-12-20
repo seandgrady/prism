@@ -10,7 +10,7 @@ from pathlib import Path
 import secrets
 from typing import Any, Mapping, Sequence
 
-from prism._safe_io import text_of, walk_folders
+from prism._safe_io import on_disk, real_path, text_of, walk_folders
 from prism._tag_team_runners import TagTeamPlan, TagTeamWorkerPlan
 from prism.dsp_fx import ambisonic_bformat_encode, build_repo_ir, measure_imd_crosstalk
 from prism.lambdaphone import build_git_cochange, focus_lambdaphones
@@ -86,8 +86,8 @@ def discover_target_paths(
     max_files: int = 20,
 ) -> list[str]:
     """Safely expand files or directories within `root` respecting Blue-Team deny-list and file cap."""
-    real_root = os.path.realpath(os.path.expanduser(str(root)))
-    if not os.path.isdir(real_root):
+    real_root = str(real_path(os.path.expanduser(str(root))))
+    if not os.path.isdir(on_disk(real_root)):
         raise ValueError(f"Root directory does not exist: {root!r}")
 
     found: list[str] = []
@@ -103,7 +103,7 @@ def discover_target_paths(
             raise SecurityError(f"Access denied: path escapes root: {real_f!r}") from exc
         if _matches_deny_list(real_f):
             return
-        if not os.path.isfile(real_f):
+        if not os.path.isfile(on_disk(real_f)):
             return
         rel = os.path.relpath(real_f, real_root).replace("\\", "/")
         if rel not in seen:
@@ -115,7 +115,7 @@ def discover_target_paths(
         if not cleaned:
             continue
         cand = cleaned if os.path.isabs(cleaned) else os.path.join(real_root, cleaned)
-        real_c = os.path.realpath(cand)
+        real_c = str(real_path(cand))
         try:
             if os.path.commonpath([real_c, real_root]) != real_root:
                 raise SecurityError(f"Access denied: path escapes root: {cleaned!r}")
@@ -124,9 +124,9 @@ def discover_target_paths(
         if _matches_deny_list(real_c):
             raise SecurityError(f"Access denied: path matches security deny-list: {cleaned!r}")
 
-        if os.path.isfile(real_c):
+        if os.path.isfile(on_disk(real_c)):
             _add_file(real_c)
-        elif os.path.isdir(real_c):
+        elif os.path.isdir(on_disk(real_c)):
             for dirpath, dirnames, filenames in walk_folders(real_c):
                 if len(found) >= max_files:
                     break
@@ -136,7 +136,7 @@ def discover_target_paths(
                         break
                     if not _is_eligible_target_name(fn):
                         continue
-                    real_fn = os.path.realpath(os.path.join(dirpath, fn))
+                    real_fn = str(real_path(os.path.join(dirpath, fn)))
                     try:
                         if os.path.commonpath([real_fn, real_root]) != real_root:
                             continue
@@ -221,10 +221,10 @@ def _select_tag_team_files(
         if not cleaned:
             continue
         cand = cleaned if os.path.isabs(cleaned) else os.path.join(real_root, cleaned)
-        real_c = os.path.realpath(cand)
-        if os.path.isdir(real_c):
+        real_c = str(real_path(cand))
+        if os.path.isdir(on_disk(real_c)):
             has_dir = True
-        elif os.path.isfile(real_c):
+        elif os.path.isfile(on_disk(real_c)):
             try:
                 if os.path.commonpath([real_c, real_root]) == real_root:
                     explicit_rels.append(os.path.relpath(real_c, real_root).replace("\\", "/"))
@@ -247,7 +247,7 @@ def _select_tag_team_files(
             break
         fp = os.path.join(real_root, rel)
         try:
-            with open(fp, "rb") as fh:
+            with open(on_disk(fp), "rb") as fh:
                 raw_b = fh.read(min(1_048_576, max_scan_bytes - total_bytes))
             text = text_of(raw_b)
             if text is None:
@@ -325,7 +325,7 @@ def plan_tag_team(
     if budget_per_worker < 256 or budget_per_worker > 16_000:
         raise ValueError("'budget_per_worker' must be between 256 and 16,000.")
 
-    real_root = os.path.realpath(os.path.expanduser(str(root)))
+    real_root = str(real_path(os.path.expanduser(str(root))))
     files, lambdaphone_focus = _select_tag_team_files(
         real_root,
         targets,

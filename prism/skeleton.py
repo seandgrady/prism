@@ -44,7 +44,7 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from prism._comments import language_of, without_comments_and_strings
 from prism._plain_names import _any_word_rx, calls_in_one_case, has_signed_names, in_one_case, name_in_code, names_in, names_with_signs
-from prism._safe_io import _first_names, _is_missing_path_error, _utf8_output, ends_quietly, files_below, read_text_file
+from prism._safe_io import _first_names, _is_missing_path_error, _utf8_output, ends_quietly, files_below, on_disk, read_text_file, real_path
 from prism.bands import DEFAULT_MULTIBAND_RACK, BandCompressorSpec, multiband_compress_bands
 from prism.radiation import measure_event_radiation
 from prism.skeleton_types import (
@@ -2066,11 +2066,11 @@ def _walk(path: Path, skipped: Callable[[str, OSError | str], object] = lambda n
         return
     too_large = f"over {MAX_SOURCE_BYTES // 1_000_000} MB"
     try:
-        st_path = path.stat()
-        root_res = path.resolve()
+        st_path = os.stat(on_disk(path))
+        root_res = real_path(path)
         if stat.S_ISREG(st_path.st_mode):
             if not _is_blocked_path(root_res):
-                if root_res.stat().st_size <= MAX_SOURCE_BYTES:
+                if st_path.st_size <= MAX_SOURCE_BYTES:
                     yield path
                 else:
                     skipped(path.as_posix(), too_large)
@@ -2087,7 +2087,7 @@ def _walk(path: Path, skipped: Callable[[str, OSError | str], object] = lambda n
         if _is_blocked_path(p):
             continue
         try:
-            st_p = p.stat()
+            st_p = os.stat(on_disk(p))
         except FileNotFoundError:
             continue
         except OSError as exc:
@@ -2096,10 +2096,10 @@ def _walk(path: Path, skipped: Callable[[str, OSError | str], object] = lambda n
         if not stat.S_ISREG(st_p.st_mode):
             continue
         try:
-            resolved = p.resolve()
+            resolved = real_path(p)
             if not resolved.is_relative_to(root_res) or _is_blocked_path(resolved):
                 continue
-            if resolved.stat().st_size > MAX_SOURCE_BYTES:
+            if st_p.st_size > MAX_SOURCE_BYTES:
                 skipped(p.as_posix(), too_large)
                 continue
         except OSError as exc:
@@ -2132,7 +2132,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     for root in args.paths:
         try:
-            root.stat()
+            os.stat(on_disk(root))
         except OSError as exc:
             if _is_missing_path_error(exc):
                 parser.error(f"no such file or folder: {root}")

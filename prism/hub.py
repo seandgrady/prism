@@ -48,7 +48,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from prism._safe_io import _require_path, _utf8_output, _utf8_stdio, ends_quietly, read_text_file
+from prism._safe_io import _require_path, _utf8_output, _utf8_stdio, ends_quietly, on_disk, read_text_file, real_path
 from prism._workers import Workers, find_program, resolve_argv, split_command, stop_worker
 from prism.skeleton import (
     MAX_SOURCE_BYTES,
@@ -173,7 +173,7 @@ def start_broker_process(
     bound_port = ports[0]
 
     token_file = _token_path((state_dir or repo_root / ".prism_hub").resolve(), bound_port)
-    return proc, bound_port, token_file.read_text(encoding="utf-8").strip()
+    return proc, bound_port, Path(on_disk(token_file)).read_text(encoding="utf-8").strip()
 
 
 @dataclass(frozen=True)
@@ -292,8 +292,8 @@ def _repo_file(repo_root: Path, rel: str) -> tuple[str, Path]:
 
     Refuses any path that lands outside the repo, through `..`, an absolute path or a link.
     """
-    root = repo_root.resolve()
-    path = (root / str(rel).replace("\\", "/")).resolve()
+    root = real_path(repo_root)
+    path = real_path(root / str(rel).replace("\\", "/"))
     if not path.is_relative_to(root):
         raise ValueError(f"{rel!r} is outside the repo")
     return path.relative_to(root).as_posix(), path
@@ -311,9 +311,10 @@ def _load_node_sources(repo_root: Path, files: Sequence[str]) -> tuple[dict[str,
         norm, path = _repo_file(repo_root, rel)
         if _is_sensitive_file(path):
             raise ValueError(f"{rel!r} is a sensitive file and cannot be loaded into a node packet.")
-        if not path.is_file() or norm in sources:
+        file = Path(on_disk(path))
+        if not file.is_file() or norm in sources:
             continue
-        if path.stat().st_size > MAX_SOURCE_BYTES:
+        if file.stat().st_size > MAX_SOURCE_BYTES:
             raise ValueError(f"{rel!r} exceeds the {MAX_SOURCE_BYTES:,}-byte per-file limit.")
         txt = read_text_file(path)
         sources[norm] = txt
@@ -409,13 +410,14 @@ class NodeBroker:
         self.allowed_tmux_session = (
             _validate_tmux_session(allowed_tmux_session) if allowed_tmux_session is not None else None
         )
-        for sub in (self.state_dir, self.state_dir / "packets", self.state_dir / "logs"):
+        state = Path(on_disk(self.state_dir, below=True))
+        for sub in (state, state / "packets", state / "logs"):
             sub.mkdir(mode=0o700, parents=True, exist_ok=True)  # Windows takes the mode here, not from chmod
             try:
                 os.chmod(sub, 0o700)
             except OSError:
                 pass
-        ignore = self.state_dir / ".gitignore"
+        ignore = state / ".gitignore"
         if not ignore.exists():  # packets hold source skeletons; logs and tokens are private
             ignore.write_text("# Written by prism.hub: nothing in here belongs in git.\n*\n", encoding="utf-8")
         self._lock = threading.RLock()
@@ -741,9 +743,10 @@ class HubServer(ThreadingHTTPServer):
         super().server_close()
         if self.token_file is None:
             return
+        file = Path(on_disk(self.token_file))
         try:
-            if self.token_file.read_text(encoding="utf-8").strip() == self.token:
-                self.token_file.unlink()
+            if file.read_text(encoding="utf-8").strip() == self.token:
+                file.unlink()
         except FileNotFoundError:
             pass
 
@@ -754,6 +757,7 @@ def _token_path(state_dir: Path, port: int) -> Path:
 
 def _write_private(path: Path, text: str) -> None:
     """Write `text` to a fresh file only this user can read (0600), never through a planted link."""
+    path = Path(on_disk(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         path.unlink()
@@ -1083,7 +1087,7 @@ def _client_token(port: int, state_dir: Path) -> str:
         return env_token
     path = _token_path(state_dir, port)
     try:
-        return path.read_text(encoding="utf-8").strip()
+        return Path(on_disk(path)).read_text(encoding="utf-8").strip()
     except FileNotFoundError:
         raise SystemExit(
             f"No hub token at {path}. Is the hub running on port {port}? "
@@ -1261,9 +1265,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "hyper":
         script = render_hyper_workspace_script(str(args.repo.resolve()), port=args.port)
         if args.out:
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(script, encoding="utf-8")
-            args.out.chmod(0o755)
+            out = Path(on_disk(args.out))
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(script, encoding="utf-8")
+            out.chmod(0o755)
             print(f"Wrote Hyper + tmux launcher to {args.out}")
         else:
             print(script, end="")

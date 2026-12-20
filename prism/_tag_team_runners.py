@@ -10,6 +10,7 @@ import sys
 import tempfile
 from typing import Any, Mapping, Sequence
 
+from prism._safe_io import on_disk
 from prism._tag_team_governor import _PRISM_PACKAGE_ROOT
 from prism._workers import split_command
 from prism.security_gate import SecurityError
@@ -737,7 +738,7 @@ def validate_worktree_base(
         real_repo = Path(os.path.realpath(os.path.expanduser(str(repo_root))))
         for parent in (real_repo, *real_repo.parents):
             try:
-                if (parent / ".git").exists():
+                if Path(on_disk(parent / ".git")).exists():
                     real_repo = parent
                     break
             except OSError:

@@ -22,7 +22,7 @@ import pathlib
 import re
 from typing import Any, Mapping, Sequence
 
-from prism._safe_io import files_below, read_text_file
+from prism._safe_io import files_below, on_disk, read_text_file
 from prism.recursive import POLES_12, compute_file_12x12_matrix, hermitian_purity
 from prism.skeleton import estimate_tokens
 
@@ -290,13 +290,13 @@ def tag_repo_for_py_to_cpp(
     """Tag an entire Python or hybrid Python+C++ repo for C++ prime promotion opportunities."""
     root = pathlib.Path(repo_root).resolve()
     if files is not None:
-        all_rel = [f for f in files if (root / f).is_file()]
+        all_rel = [f for f in files if pathlib.Path(on_disk(root / f)).is_file()]
     else:
         all_rel = sorted(
             str(p.relative_to(root).as_posix())
             for p in files_below(root, lambda name: name in (".git", "__pycache__"))
             if (p.name.lower().endswith((".py", ".pyw")) or p.suffix.lower() in _CPP_FILE_SUFFIXES)
-            and p.is_file()
+            and pathlib.Path(on_disk(p)).is_file()
             and ".git" not in p.parts
             and "__pycache__" not in p.parts
         )

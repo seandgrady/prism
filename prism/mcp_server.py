@@ -40,7 +40,7 @@ import time
 import traceback
 from typing import Any, Callable, Mapping, Sequence, TextIO
 
-from prism._safe_io import _utf8_output, _utf8_stdio, decoded, ends_quietly, walk_folders
+from prism._safe_io import _utf8_output, _utf8_stdio, decoded, ends_quietly, on_disk, real_path, walk_folders
 from prism.audit_ledger import PrismAuditLedger
 from prism.bands import (
     DEFAULT_MULTIBAND_RACK,
@@ -292,8 +292,8 @@ def _resolve_roots(
     seen: set[str] = set()
     for entry in raw_entries:
         expanded = os.path.expanduser(_drive_path(entry))
-        real = os.path.realpath(expanded)
-        if not os.path.isdir(real):
+        real = str(real_path(expanded))
+        if not os.path.isdir(on_disk(real)):
             if cli_roots:
                 raise ValueError(f"Allowed root does not exist or is not a directory: {entry!r}")
             continue
@@ -1297,7 +1297,7 @@ class PrismMCPServer:
         """
         cur = os.path.dirname(real_path)
         while _is_within_root(cur, matched_root):
-            if os.path.exists(os.path.join(cur, ".git")):
+            if os.path.exists(on_disk(os.path.join(cur, ".git"))):
                 return Path(os.path.relpath(real_path, cur)).as_posix()
             if cur == matched_root:
                 break
@@ -1332,7 +1332,7 @@ class PrismMCPServer:
             raise SecurityError("Access denied: path escapes allowed roots.")
 
         if os.path.isabs(expanded):
-            real = os.path.realpath(expanded)
+            real = str(real_path(expanded))
             matched_root: str | None = None
             for root in self.allowed_roots:
                 if _is_within_root(real, root):
@@ -1342,7 +1342,7 @@ class PrismMCPServer:
                 raise SecurityError("Access denied: path escapes allowed roots.")
             if _matches_deny_list(real):
                 raise SecurityError("Access denied: path matches security deny-list.")
-            if not os.path.exists(real):
+            if not os.path.exists(on_disk(real)):
                 raise FileNotFoundError(f"File not found within allowed roots: {self._canonical_label(real, matched_root)}")
             return self._canonical_label(real, matched_root), real, matched_root
 
@@ -1359,17 +1359,17 @@ class PrismMCPServer:
                     candidates.insert(0, os.path.join(root, norm_rel[len(alias) + 1 :]))
 
             for cand in candidates:
-                real = os.path.realpath(cand)
+                real = str(real_path(cand))
                 if not _is_within_root(real, root):
                     # Immediate refusal if an actual symlink in this root escapes confinement
-                    if os.path.lexists(cand):
+                    if os.path.lexists(on_disk(cand)):
                         raise SecurityError("Access denied: path escapes allowed roots.")
                     saw_escape = True
                     continue
                 if _matches_deny_list(real):
                     raise SecurityError("Access denied: path matches security deny-list.")
                 label = self._canonical_label(real, root)
-                if os.path.exists(real):
+                if os.path.exists(on_disk(real)):
                     return label, real, root
                 if first_valid_missing is None:
                     first_valid_missing = (label, real)
@@ -1391,7 +1391,7 @@ class PrismMCPServer:
         """
         label, real, matched_root = self._resolve_allowed_file_with_root(raw_path)
         try:
-            st = os.stat(real)
+            st = os.stat(on_disk(real))
         except OSError as exc:
             raise FileNotFoundError(f"Unable to read file: {label}") from exc
 
@@ -1402,7 +1402,7 @@ class PrismMCPServer:
             raise ValueError(f"File {label!r} exceeds per-file size limit ({file_cap:,} bytes).")
 
         try:
-            with open(real, "rb") as fh:
+            with open(on_disk(real), "rb") as fh:
                 raw = fh.read(file_cap + 1)
         except OSError as exc:
             raise FileNotFoundError(f"Unable to read file: {label} ({exc.strerror or type(exc).__name__})") from exc
@@ -1450,7 +1450,7 @@ class PrismMCPServer:
         left = _LeftOut() if left_out is None else left_out
         seen_files = set(named) if seen is None else seen
         label, real, matched_root = self._resolve_allowed_file_with_root(raw_path)
-        if not os.path.isdir(real):
+        if not os.path.isdir(on_disk(real)):
             return [raw_path]
         found: list[str] = []
         has_named = False
@@ -1479,7 +1479,7 @@ class PrismMCPServer:
                 if d in _DIR_EXPAND_BUILD_OUT_DIRS and not inside_src:
                     continue
                 cand_d = os.path.join(dirpath, d)
-                real_d = os.path.realpath(cand_d)
+                real_d = str(real_path(cand_d))
                 if not _is_within_root(real_d, matched_root) or _matches_deny_list(cand_d) or _matches_deny_list(real_d):
                     continue
                 kept_dirs.append(d)
@@ -1495,16 +1495,16 @@ class PrismMCPServer:
                 ):
                     continue
                 cand_f = os.path.join(dirpath, fn)
-                if os.path.islink(cand_f):
+                if os.path.islink(on_disk(cand_f)):
                     continue
-                real_f = os.path.realpath(cand_f)
+                real_f = str(real_path(cand_f))
                 if not _is_within_root(real_f, matched_root) or _matches_deny_list(cand_f) or _matches_deny_list(real_f):
                     continue
                 if real_f in seen_files:
                     has_named = True
                     continue
                 try:
-                    st = os.stat(real_f)
+                    st = os.stat(on_disk(real_f))
                 except OSError:
                     seen_files.add(real_f)
                     left.unreadable.append(self._canonical_label(real_f, matched_root))
@@ -1524,7 +1524,7 @@ class PrismMCPServer:
                         return found
                     continue
                 try:
-                    with open(real_f, "rb") as _fh:
+                    with open(on_disk(real_f), "rb") as _fh:
                         _head = _fh.read(8192)
                 except OSError:
                     seen_files.add(real_f)
@@ -1572,7 +1572,7 @@ class PrismMCPServer:
             if not isinstance(item, str) or not item.strip():
                 return raw_paths, None
             _, real_probe, matched_root = self._resolve_allowed_file_with_root(item)
-            is_dir = os.path.isdir(real_probe)
+            is_dir = os.path.isdir(on_disk(real_probe))
             if is_dir:
                 has_dir = True
             resolved_items.append((item, real_probe, matched_root, is_dir))
@@ -1749,7 +1749,7 @@ class PrismMCPServer:
             if not isinstance(item, str) or not item.strip():
                 raise ValueError("Every entry in 'paths' must be a non-empty string.")
             reals.append(self._resolve_allowed_file_with_root(item)[1])
-        named = frozenset(real for real in reals if not os.path.isdir(real))  # these have their place, whatever the folders hold
+        named = frozenset(real for real in reals if not os.path.isdir(on_disk(real)))  # these have their place, whatever the folders hold
         expanded_inputs: list[tuple[str, bool]] = []
         room = MAX_FILES_PER_CALL - len(named)
         walked_seen: set[str] = set(named)
@@ -1822,7 +1822,7 @@ class PrismMCPServer:
         """Re-check recorded ``(mtime_ns, sha256)`` fingerprints against disk safely."""
         stale: list[str] = []
         for fp in rec.fingerprints:
-            real_now = os.path.realpath(fp.real_path)
+            real_now = str(real_path(fp.real_path))
             if not any(_is_within_root(real_now, root) for root in self.allowed_roots):
                 stale.append(fp.label)
                 continue
@@ -1830,12 +1830,12 @@ class PrismMCPServer:
                 stale.append(fp.label)
                 continue
             try:
-                st = os.stat(real_now)
+                st = os.stat(on_disk(real_now))
                 file_cap = MAX_MD_FILE_BYTES if Path(real_now).suffix.lower() in _MD_SUFFIXES else MAX_FILE_BYTES
                 if not stat.S_ISREG(st.st_mode) or st.st_size > file_cap:
                     stale.append(fp.label)
                     continue
-                with open(real_now, "rb") as fh:
+                with open(on_disk(real_now), "rb") as fh:
                     raw = fh.read(file_cap + 1)
                 if len(raw) > file_cap:
                     stale.append(fp.label)
@@ -4105,7 +4105,7 @@ class PrismMCPServer:
                 f"Unsupported binary extension {suf!r}; allowed: {', '.join(sorted(_BINARY_XRAY_SUFFIXES))}."
             )
         try:
-            st = os.stat(real)
+            st = os.stat(on_disk(real))
         except OSError as exc:
             raise FileNotFoundError(f"Unable to read binary: {label}") from exc
         if not stat.S_ISREG(st.st_mode):

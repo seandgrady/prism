@@ -25,7 +25,7 @@ import pathlib
 import re
 from typing import Any, Mapping, Sequence
 
-from prism._safe_io import files_below, text_of
+from prism._safe_io import files_below, on_disk, real_path, text_of
 from prism.demand_cache import evaluate_gut_feeling
 from prism.eidophone import CodeGraph, build_code_graph
 from prism.py_to_cpp_tagger import tag_repo_for_py_to_cpp
@@ -354,7 +354,7 @@ def _collect_blind_sources(
     roots_to_scan = [root / s for s in include_subdirs] if include_subdirs else [root]
     candidates: list[tuple[int, str, pathlib.Path]] = []
     for base in roots_to_scan:
-        if not base.exists():
+        if not pathlib.Path(on_disk(base)).exists():
             continue
         for fp in files_below(base, lambda name: name.lower() in BLIND_EXCLUDE_DIRS or name.startswith(".")):
             rel = fp.relative_to(root).as_posix()
@@ -367,17 +367,18 @@ def _collect_blind_sources(
             suf = fp.suffix.lower()
             if suf not in SUPPORTED_SKELETON_SUFFIXES or suf in (".md", ".markdown"):
                 continue
-            if not fp.is_file() or fp.is_symlink():
+            file = pathlib.Path(on_disk(fp))
+            if not file.is_file() or file.is_symlink():
                 continue
             try:
-                sz = fp.stat().st_size
+                sz = file.stat().st_size
             except OSError:
                 continue
             if sz <= 0 or sz > max_file_bytes:
                 continue
             # Prioritize production source over tests slightly while still including tests for band closure
             is_test = int(infer_se_band(rel) == "TEST")
-            candidates.append((is_test, -sz, rel, fp))
+            candidates.append((is_test, -sz, rel, file))
 
     # Balanced cap: up to 75% non-test, 25% test so TEST<->CODE band closure is faithfully measured
     non_tests = sorted((c for c in candidates if c[0] == 0), key=lambda t: (t[1], t[2]))
@@ -386,9 +387,9 @@ def _collect_blind_sources(
     n_tst = min(len(tests), max_files - n_non)
     chosen = non_tests[:n_non] + tests[:n_tst]
     out: dict[str, str] = {}
-    for _, _, rel, fp in sorted(chosen, key=lambda t: t[2]):
+    for _, _, rel, file in sorted(chosen, key=lambda t: t[2]):
         try:
-            raw = fp.read_bytes()
+            raw = file.read_bytes()
         except OSError:
             continue
         text = text_of(raw)
@@ -701,7 +702,7 @@ def autocomplete_repo(
         (non-atomic multi-writes, policy/allow-list/stream scars, open decisions, Python->C++ prime tagger).
       Stage 2 (Claude/LLM hydration): Hydrate only top Stage-1 hotspots/scars cleanly via Prism MCP.
     """
-    root = pathlib.Path(target_root).resolve()
+    root = real_path(target_root)
     sources = _collect_blind_sources(root, include_subdirs=include_subdirs, max_files=max_files)
     events_by_path: dict[str, tuple[SkeletonEvent, ...]] = {
         p: extract_skeleton(txt, p) for p, txt in sources.items()
